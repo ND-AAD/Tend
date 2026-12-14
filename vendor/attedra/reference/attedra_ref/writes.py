@@ -51,8 +51,8 @@ from .stories import (Namer, StoryIntervals, all_stories, evaluate_story_in_view
 from .transitions import (Unit, directing_stories, expectation_unavailable, plan_transitions, unit_of_begin,
                           units_about, validate_transition_write)
 from .validate import validate_act, validate_definition, validate_values
-from .values import (compact, iter_refs, literal_equal, normalize, parse_compact,
-                     parse_json_text, ref_item_ids, ref_triple, to_json_text)
+from .values import (check_numbers, compact, compact_id, iter_refs, literal_equal, normalize,
+                     parse_json_text, parse_record, ref_item_ids, ref_triple, to_json_text)
 from .view import Frame, View, connection_active_at, connection_state, materialized_properties
 
 
@@ -118,6 +118,19 @@ class StoreResolver:
         return out
 
 
+def _check_base_references(value):
+    # Run before the replay shortcut. Triple equality would silently discard
+    # an option coordinate, even in a nested selector or Item definition.
+    for ref in iter_refs(value):
+        if ref.get("@ref") == "assertion" and "option" in ref:
+            raise WriteError("format_mismatch", "Base Session requires legacy triple references")
+
+
+def _check_ids(*ids):
+    if not all(map(compact_id, ids)):
+        raise WriteError("10.2.4", "Base IDs must be nonempty text without NUL, |, #, ^support: or ->")
+
+
 class Writer:
     def __init__(self, store: Store) -> None:
         self.store = store
@@ -130,16 +143,27 @@ class Writer:
         return self.store.conn
 
     @contextmanager
-    def _tx(self, serializable: bool = False):
+    def _tx(self, serializable: bool = False, *, writing: bool = True):
         """One transaction per operation; confirmation of a removal runs at
         serializable isolation (8.5.4)."""
         conn = self.conn
-        if conn.info.transaction_status != 0:  # not idle: close a read's implicit transaction
-            conn.rollback()
+        # Ordinary nested writes use savepoints. A nested transaction cannot
+        # raise the isolation level for permanent removal.
+        if serializable and conn.info.transaction_status != 0:
+            raise WriteError("transaction_active", "Confirm removal on an idle connection")
         with conn.transaction():
             if serializable:
                 with conn.cursor() as cur:
                     cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            elif writing and conn.execute("SHOW transaction_isolation").fetchone()[0] != "read committed":
+                # A table lock serializes writers but cannot refresh an older
+                # caller snapshot. A savepoint cannot change that isolation.
+                raise WriteError("isolation_not_supported", "Base writes require READ COMMITTED")
+            if writing:
+                # Validate against the previous writer's committed state. The
+                # unique keys alone cannot protect schedule ordinals, JSON
+                # dependencies or derived periods across different records.
+                conn.execute("LOCK TABLE items, connections, assertions IN SHARE ROW EXCLUSIVE MODE")
             self.store.no_jit()
             yield
 
@@ -167,8 +191,11 @@ class Writer:
             if not isinstance(definition, dict):
                 raise WriteError("10.2.4", "a definition must be a JSON object (2.1.2)")
         definition = {} if definition is None else definition
-        if not isinstance(item_id, str) or not item_id or not isinstance(kind, str) or not kind:
-            raise WriteError("10.2.4", "an Item needs a string id and kind (2.1.2)")
+        _check_ids(item_id)
+        if not isinstance(kind, str) or not kind or "\x00" in kind:
+            raise WriteError("10.2.4", "Item kind must be nonempty text")
+        check_numbers(definition)
+        _check_base_references(definition)
         if label is not None and not isinstance(label, str):
             raise WriteError("10.2.4", "an Item's label is text (2.1.2)")
         with self._tx():
@@ -189,10 +216,13 @@ class Writer:
     # -- connections (8.6.1) --------------------------------------------------------------
 
     def connect(self, a: str, b: str, at: str) -> dict:
+        _check_ids(a, b)
         when = T.parse_instant(at)
         if when is None:
             raise WriteError("10.2.4", f"{at!r} is not an instant in a 4.2.1 form")
         with self._tx():
+            if self.store.item_exists(f"{a}->{b}"):
+                raise WriteError("10.2.4", "Connection address collides with a legacy Item ID")
             for x in (a, b):
                 if not self.store.item_exists(x):
                     raise WriteError("10.2.2", f"Item {x!r} does not resolve")
@@ -264,9 +294,6 @@ class Writer:
             if ref.get("@ref") == "assertion" and ref.get("item") == ref.get("context") and values.get("@action") == "correct":
                 subjects |= {a.triple[0] for a in self.store.assertions_at_context(ref["item"])}
                 subjects |= self._timing_subjects(ref["item"])
-        if triple[0] == triple[2] and "@action" not in values:
-            # a self-description attributes the statements its issuance carries (3.1.2, 3.3.2)
-            subjects |= {a.triple[0] for a in self.store.assertions_at_context(triple[1]) if a.triple[2] == triple[2]}
         if values.get("@action") == "correct":
             for t in act_targets(values):
                 if t.get("@ref") == "item":
@@ -282,14 +309,71 @@ class Writer:
                                     subjects.add(r["item"])
                                 elif r.get("@ref") == "item" and isinstance(r.get("id"), str):
                                     subjects.add(r["id"])
-        it = acc.item(triple[0])
-        if it is not None and it.is_eligibility:
-            subjects |= {a.triple[0] for a in self.store.assertions_by_source(triple[0])}
+        subjects |= self._qualification_subjects(acc, triple, values)
         subjects |= self._normalization_subjects(acc, values)
         for s in list(subjects):
             st = load_story(acc, s)
             if st and st.subject:
                 subjects.add(st.subject)
+        return subjects
+
+    def _qualification_subjects(self, acc: Account, triple: Triple, values: dict) -> set[str]:
+        """3.3.2, 7.6.9, 8.5.2(c): follow changes to criteria and issuance attribution.
+        A correction may redirect a withdrawal or another correction. Follow both the old
+        and replacement targets, including the recorded targets a correction can restore."""
+        pending = [(triple, values)]
+        seen: set[Triple] = set()
+        subjects: set[str] = set()
+        criteria: set[str] = set()
+        issuances: dict[str, set[str]] = {}
+        contexts: set[str] = set()
+        while pending:
+            t, v = pending.pop()
+            context = None
+            if "@eligible" in v:
+                criteria.add(t[0])
+            if t[0] == t[2] and "@action" not in v:
+                issuances.setdefault(t[1], set()).add(t[2])
+            issued = v.get("@issuance")
+            if "@distribution" in v and isinstance(issued, dict) and isinstance(issued.get("id"), str):
+                issuances.setdefault(issued["id"], set()).add(t[0])
+            if "@published" in v and t[0] == t[1]:
+                context = t[1]
+            if v.get("@action") in ("withdraw", "correct"):
+                for ref in act_targets(v):
+                    if ref.get("@ref") == "assertion":
+                        target = ref_triple(ref)
+                        if target not in seen:
+                            seen.add(target)
+                            for rec in (acc.get(target), acc.rs.assertions.get(target)):
+                                if rec is not None:
+                                    pending.append((target, rec.values))
+                        if v.get("@outcome") == "replace" and isinstance(v.get("@corrected"), dict):
+                            pending.append((target, v["@corrected"]))
+                    elif ref.get("@ref") == "item" and v["@action"] == "correct":
+                        item = acc.item(ref["id"])
+                        replacement = v.get("@corrected")
+                        definition = replacement.get("definition") if isinstance(replacement, dict) else None
+                        if (item and item.is_eligibility) or (isinstance(definition, dict) and definition.get("@eligibility")):
+                            criteria.add(ref["id"])
+                        context = ref["id"]
+            if context is not None and context not in contexts:
+                # Changing context time also moves criteria and withdrawals at that context.
+                contexts.add(context)
+                for record in self.store.assertions_at_context(context):
+                    subjects.add(record.triple[0])
+                    if record.triple not in seen:
+                        seen.add(record.triple)
+                        current = acc.get(record.triple)
+                        pending.append((record.triple, (current or record).values))
+        for context in issuances.keys() - contexts:
+            for record in self.store.assertions_at_context(context):
+                if record.triple[2] in issuances[context]:
+                    subjects.add(record.triple[0])
+                    # The issuance can itself carry criteria visible to a participant.
+                    if "@eligible" in (acc.get(record.triple) or record).values:
+                        criteria.add(record.triple[0])
+        subjects |= {a.triple[0] for source in criteria for a in self.store.assertions_by_source(source)}
         return subjects
 
     def _normalization_subjects(self, acc: Account, values: dict) -> set[str]:
@@ -362,15 +446,22 @@ class Writer:
         values = parse_json_text(values_json)
         if not isinstance(values, dict):
             raise WriteError("10.2.4", "values must be a JSON object (2.3.1)")
+        _check_ids(item, context, source)
+        _check_base_references(values)
         values = normalize(values)
         rec_at = None
         if recorded_at is not None:
             i = T.parse_instant(recorded_at)
             if i is None:
                 raise WriteError("10.2.4", f"recorded_at {recorded_at!r} is not an instant")
-            rec_at = T.to_datetime(i)
+            try:
+                rec_at = T.to_datetime(i)
+            except OverflowError:
+                raise WriteError("10.2.4", "recorded_at is outside the supported UTC range") from None
         triple = (item, context, source)
         with self._tx():
+            if self.store.item_exists(compact(triple)):
+                raise WriteError("10.2.4", "Assertion address collides with a legacy Item ID")
             for x in triple:
                 if not self.store.item_exists(x):
                     raise WriteError("10.2.2", f"Item {x!r} does not resolve (2.3.1)")
@@ -530,13 +621,18 @@ class Writer:
     def _plan(self, target: str) -> dict:
         """The plan step: the complete set of dependents under 8.5.2, computed within the
         managed store, and the hash of everything examined."""
-        ref = parse_compact(target)
+        # Deleting a narrower selector must never silently delete the entire
+        # Assertion. A malformed or ambiguous compact address is not a plan.
+        refused = {"status": "refused", "reason": "unsupported_target", "dependents": []}
+        ref = parse_record(target)
+        if ref is None or (ref["@ref"] == "assertion" and self.store.item_exists(target)):
+            return refused
         if ref["@ref"] == "assertion":
             triple = ref_triple(ref)
             raw = self.store.get_assertion(triple)
             if raw is None:
                 return {"status": "refused", "reason": "not_found", "dependents": []}
-            deps = {compact(a.triple) for a in self.store.referencing_assertion(triple) if a.triple != triple}
+            deps = self.store.assertion_dependents(triple)
             if is_transition_record(raw.values):
                 # 8.5.2: a begin act, an end act or a revise is a recorded interpretation; the
                 # reads of its unit's standing read it, so its unit is a dependent under (c)
@@ -547,7 +643,9 @@ class Writer:
             rs, impact, missing = self._impact(triple, raw)
             deps |= impact
             digest = _digest(("A", triple, to_json_text(raw.values)), rs)
-            extended = carries_member(raw.values, DECLARED_REFERENCE_EXTENSION)
+            extended = self.store.blocking_extension(item=False)
+            if extended is None and carries_member(raw.values, DECLARED_REFERENCE_EXTENSION):
+                extended = DECLARED_REFERENCE_EXTENSION
             if missing is not None and not extended:
                 # 8.5.2(c), 10.3, README §2: the impact test examines a unit evaluated under an
                 # interpretation the reference does not have, so its dependency knowledge is
@@ -568,14 +666,13 @@ class Writer:
             # 10.4.4, 10.3: while any record in the store carries the declared extension, it may
             # reference this Item in a form discovery (2.4.5) does not find, so dependency
             # knowledge is incomplete and the plan is refused
-            extended = carries_member(it.definition, DECLARED_REFERENCE_EXTENSION) \
-                or self.store.declared_extension_in_store()
+            extended = self.store.blocking_extension(item=True)
         else:
             return {"status": "refused", "reason": "unsupported_target", "dependents": []}
         if extended:
             # 8.5.2(e), 10.4.4: a record carrying a declared non-standard-reference extension has
             # downstream impact by definition; any other dependents are listed with it
-            return {"status": "refused", "dependents": sorted(deps), "extension": DECLARED_REFERENCE_EXTENSION}
+            return {"status": "refused", "dependents": sorted(deps), "extension": extended}
         if deps:
             return {"status": "refused", "dependents": sorted(deps)}
         return {"status": "planned", "plan": _plan_id(target, digest)}
@@ -600,7 +697,7 @@ class Writer:
 
     def _impact(self, triple: Triple, raw: RawAssertion) -> tuple[RecordSet, set[str], str | None]:
         """8.5.2(c): derived results that removing the record would change at any cutoff:
-        occurrence times, distribution coverage, expectation standing and story intervals,
+        occurrence times, distribution coverage, qualification, expectation standing and story intervals,
         standing and endings. The perspectives tested are the record perspective, that of
         every Item named as ``@producer`` or in a ``@distribution`` of the examined records,
         and that of one participant named in none of them; each story is evaluated under its
@@ -616,14 +713,9 @@ class Writer:
             elif r.get("@ref") == "item":
                 subjects.add(r["id"])
         subjects |= {a.triple[0] for a in st.assertions_at_context(triple[0])}
-        if triple[0] == triple[2]:
-            subjects |= {a.triple[0] for a in st.assertions_by_source(triple[2]) if a.triple[1] == triple[1]}
         iss = v.get("@issuance")
         if isinstance(iss, dict) and iss.get("id"):
             subjects |= {a.triple[0] for a in st.assertions_by_source(triple[0]) if a.triple[1] == iss["id"]}
-        subj_item = st.get_item(triple[0])
-        if subj_item is not None and subj_item.is_eligibility:
-            subjects |= {a.triple[0] for a in st.assertions_by_source(triple[0])}
         if v.get("@action") == "reinterpret":
             # 8.5.2(c): for a normalization, the units whose subjects are members of its scope
             # at some instant from its effective time (7.3.8)
@@ -632,6 +724,7 @@ class Writer:
                     subjects |= {t["id"]} | st.reach(t["id"])
         rs = st.load_closure(subjects | set(triple))
         acc1 = Account(rs)
+        subjects |= self._qualification_subjects(acc1, triple, v)
         for s in list(subjects):
             story = load_story(acc1, s)
             if story and story.subject:
@@ -649,8 +742,8 @@ class Writer:
             o1, o0 = acc1.context_instant(t[1]), acc0.context_instant(t[1])
             if (o1[0].text if o1[0] else o1[1]) != (o0[0].text if o0[0] else o0[1]):
                 deps.add(compact(t))
-        cutoffs = _cutoffs(acc1)
-        participants = sorted({x["id"] for r in acc1.records.values()
+        cutoffs = _cutoffs(acc1, acc0)
+        participants = sorted({x["id"] for acc in (acc1, acc0) for r in acc.records.values()
                                for k in ("@distribution", "@producer")
                                for x in (r.values.get(k) if isinstance(r.values.get(k), list) else [r.values.get(k)])
                                if isinstance(x, dict) and isinstance(x.get("id"), str)})
@@ -680,6 +773,8 @@ class Writer:
                     # each unit under its own interpretation (8.5.2(c))
                     e1 = Expectation(v1, r, schedule=own_schedule(acc1, r, v1))
                     e0 = Expectation(v0, acc0.records[t], schedule=own_schedule(acc0, acc0.records[t], v0))
+                    if (e1.eligibility or e0.eligibility) and _qualification_sig(e1, triple) != _qualification_sig(e0, triple):
+                        deps.add(compact(t))
                     for prop in e1.props:
                         if _standing_sig(e1.standing(prop, c, with_current=False)) != \
                                 _standing_sig(e0.standing(prop, c, with_current=False)):
@@ -709,7 +804,7 @@ class Writer:
         return rs, deps, missing
 
     def plan_removal(self, target: str) -> dict:
-        with self._tx():
+        with self._tx(writing=False):
             res = self._plan(target)
         if res.get("status") == "planned":
             self.live_plans.add(res["plan"])
@@ -725,8 +820,9 @@ class Writer:
         with self._tx(serializable=True):
             again = self._plan(target)
             if again.get("status") != "planned" or _decode_plan(again["plan"])[1] != digest:
+                self.live_plans.discard(plan)
                 raise WriteError("plan_stale", "the target or its dependents changed since the plan; plan again (8.5.4)")
-            ref = parse_compact(target)
+            ref = parse_record(target)
             if ref["@ref"] == "assertion":
                 triple = ref_triple(ref)
                 raw = self.store.get_assertion(triple)
@@ -800,14 +896,34 @@ def _unnamed_participant(acc: Account) -> str:
     return pid
 
 
-def _cutoffs(acc: Account) -> list:
+def _cutoffs(*accounts: Account) -> list:
     """Every instant at which a derived result can change, and the whole history."""
     insts = {}
-    for r in acc.records.values():
-        for i in (acc.occurrence(r), acc.effective(r) if r.is_act else None):
-            if i is not None:
-                insts[i.text] = i
+    for acc in accounts:
+        for r in acc.records.values():
+            for i in (acc.occurrence(r), acc.effective(r) if r.is_act else None):
+                if i is not None:
+                    insts[i.text] = i
     return sorted(insts.values(), key=lambda i: i.key) + [None]
+
+
+def _qualification_sig(exp: Expectation, removed: Triple) -> dict:
+    """Qualification precedes the value and timing tests (3.3.2, 6.5.1). A wrong value
+    still has a source and possibly an unmet criterion. Compare surviving evidence only."""
+    out = {}
+    for a in exp.acc.statements_about(exp.rec.item):
+        if a.triple == removed or exp.view.statement_in(a) is False:
+            continue
+        versions = exp.acc.statement_versions(a)
+        props = tuple(prop for prop in exp.props if any(prop in values for values in versions))
+        occ = exp.acc.occurrence(a)
+        if props and occ is not None:
+            # A superseded rule with identical wording can take over if the applicable
+            # rule is removed. Only the rules in force for this submission matter.
+            rules = exp.criteria_in_force(occ) if exp.eligibility else []
+            basis = tuple(r.triple for _, _, r in rules) if rules is not None else None
+            out[a.triple] = (props, exp.qualifies(a, occ), basis)
+    return out
 
 
 def _standing_sig(s: dict) -> tuple:

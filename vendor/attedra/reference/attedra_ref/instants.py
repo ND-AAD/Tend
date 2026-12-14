@@ -62,7 +62,7 @@ def _seconds(dt: datetime) -> Fraction:
 
 def parse_instant(text) -> Instant | None:
     """Parse an instant in one of the three forms of 4.2.1; None when malformed."""
-    if not isinstance(text, str):
+    if not isinstance(text, str) or not text.isascii():
         return None
     return _parse_instant(text)
 
@@ -72,7 +72,7 @@ def _parse_instant(text: str) -> Instant | None:
     """The parse of one text. An Instant is immutable, so equal texts share one (a read
     parses the same few contexts' times many times)."""
     try:
-        m = _SECOND_RE.match(text)
+        m = _SECOND_RE.fullmatch(text)
         if m:
             y, mo, d, h, mi, s, frac, off = m.groups()
             tz = _offset(off)
@@ -87,7 +87,7 @@ def _parse_instant(text: str) -> Instant | None:
             else:
                 width = Fraction(1)
             return Instant(text, start, start + width, "second")
-        m = _MINUTE_RE.match(text)
+        m = _MINUTE_RE.fullmatch(text)
         if m:
             y, mo, d, h, mi, off = m.groups()
             tz = _offset(off)
@@ -95,11 +95,12 @@ def _parse_instant(text: str) -> Instant | None:
                 return None
             start = _seconds(datetime(int(y), int(mo), int(d), int(h), int(mi), tzinfo=tz))
             return Instant(text, start, start + 60, "minute")
-        m = _DATE_RE.match(text)
+        m = _DATE_RE.fullmatch(text)
         if m:
             y, mo, d, off = m.groups()
             tz = _offset(off)
-            if tz is None:
+            # XML Schema date offsets range from -14:00 to +14:00 (§4.2.1).
+            if tz is None or abs(tz.utcoffset(None)) > timedelta(hours=14):
                 return None
             date(int(y), int(mo), int(d))
             start = _seconds(datetime(int(y), int(mo), int(d), tzinfo=tz))
@@ -207,14 +208,19 @@ def duration(seconds: Fraction) -> str:
         return f"P{int(seconds // 86400)}D"
     if seconds.denominator == 1:
         return f"PT{int(seconds)}S"
-    # exact decimal seconds where finite, otherwise a rounded rational
-    num, den = seconds.numerator, seconds.denominator
-    for k in range(1, 20):
-        if (num * 10 ** k) % den == 0:
-            whole = num * 10 ** k // den
-            s = str(whole).rjust(k + 1, "0")
-            return f"PT{s[:-k]}.{s[-k:]}S"
-    return f"PT{float(seconds)}S"
+    # All parsed instants have finite decimal endpoints. Long division
+    # retains every fractional digit, even below the binary float range.
+    whole, remainder = divmod(abs(seconds.numerator), seconds.denominator)
+    digits = []
+    seen = set()
+    while remainder:
+        if remainder in seen:
+            raise ValueError("duration has no finite decimal expansion")
+        seen.add(remainder)
+        digit, remainder = divmod(remainder * 10, seconds.denominator)
+        digits.append(str(digit))
+    sign = "-" if seconds < 0 else ""
+    return f"PT{sign}{whole}.{''.join(digits)}S"
 
 
 def late_by(evidence: Instant, deadline: Instant) -> str:

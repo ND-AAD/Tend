@@ -159,7 +159,7 @@ def test_V4_confident_wrong_pick_is_rewritten_on_evidence(app):
     assert app.ledger.claim(changed[0]).subject_id == v2
     b = app.brief("2026-11-12T09:00-08:00")
     assert [(l.section, l.text) for l in b.lines] == [("Changed by my re-checks",
-        'Deliver: Acme deck v2 (was Acme deck v1), asked by ann@acme.com; '
+        'Deliver: Acme deck v2 (was Acme deck v1), asked by ann@acme.com, no longer open; '
         'I re-read "could you send me the deck by Friday" as about Acme deck v2')]   # closed, and shown
     assert nightly.review_queue() == []                      # the oddity is gone, nothing left to check
 
@@ -314,7 +314,11 @@ def test_V9_a_poison_message_is_set_aside_and_shown(app, monkeypatch):
     assert app.ledger.meta("stale") == "0"
     monkeypatch.undo()
     assert app.projector.release_quarantine() == ["ev:gmail:m2"]
-    assert app.brief("2026-11-12T09:00-08:00").lines == []    # retried after the fix: the reply counts
+    recovered = app.brief("2026-11-12T09:00-08:00")
+    notice, = recovered.lines
+    assert not recovered.notices and not app.projector.open_now()
+    assert notice.section == "Changed by my re-checks"
+    assert "no longer open" in notice.text and "retried the records set aside" in notice.text
 
 
 def test_V9_an_unattributable_failure_serves_the_old_list(app, monkeypatch):

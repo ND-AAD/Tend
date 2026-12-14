@@ -11,14 +11,15 @@ is unspecified and the affected result must be reported as ambiguous (4.5.3).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from graphlib import CycleError, TopologicalSorter
+from typing import Any, Callable
 
 from . import instants as T
 from .account import Account
 from .instants import Instant
 from .interpretations import LITERAL, LITERAL_REQUEST, Interpretation, get_interpretation
 from .model import Rec, is_distribution_record
-from .values import is_item_ref
+from .values import compact, is_item_ref
 
 
 def tri_and(*vals: bool | None) -> bool | None:
@@ -142,6 +143,10 @@ class View:
     def interp(self) -> Interpretation:
         return self.frame.interp
 
+    @property
+    def membership(self) -> Membership:
+        return scope_members(self.acc, self.frame.scope, self.cutoff)
+
     def within(self, inst: Instant | None, cutoff: Instant | None = None) -> bool | None:
         """Is the instant at or before the cutoff (4.6.1)?"""
         c = cutoff if cutoff is not None else self.cutoff
@@ -257,16 +262,104 @@ def _ids(lst) -> list[str]:
 
 
 @dataclass
+class Lifecycle:
+    active: bool | None
+    # False means a definite no-op, None an unresolved effect (4.5.3, 8.6.6).
+    events: list[tuple[Instant, str, Rec, bool | None]] = field(default_factory=list)
+    ambiguous: list[str] = field(default_factory=list)
+
+    def apply(self, acc: Account, group: list[tuple[Instant, Rec]], cutoff: Instant | None) -> None:
+        """Apply a cluster of overlapping instants in evidence order (4.5.2). Each
+        action fixes the resulting state even if it was a no-op. With several valid
+        orders, the possible last acts suffice to decide whether membership varies."""
+        if len(group) == 1 and (cutoff is None or T.at_or_before(group[0][0], cutoff) is True):
+            self._record(*group[0])
+            return
+        before = {i: set() for i in range(len(group))}
+        required = set()
+        for i, (t, r) in enumerate(group):
+            if cutoff is None or T.at_or_before(t, cutoff) is True:
+                required.add(i)
+            for j in range(i):
+                relation = acc.precedes(group[j][1], r)
+                if relation is True:
+                    before[i].add(j)
+                elif relation is False:
+                    before[j].add(i)
+        graph = TopologicalSorter(before)
+        ordered, unique = [], True
+        try:
+            graph.prepare()
+            while graph.is_active():
+                ready = graph.get_ready()
+                unique &= len(ready) == 1
+                ordered.extend(ready)
+                graph.done(*ready)
+        except CycleError:
+            # Contradictory sequence evidence cannot supply a reliable order.
+            unique = False
+            before = {i: set() for i in before}
+        # An act spanning the cutoff is optional unless it precedes a required act.
+        for i in reversed(ordered):
+            if i in required:
+                required.update(before[i])
+        if unique and len(required) == len(group):
+            for i in ordered:
+                self._record(*group[i])
+            return
+        if all(self.active == (r.action == "reconnect") for _, r in group):
+            self.events.extend((t, r.action, r, False) for t, r in group)
+            return
+        maximal = set(before).difference(*(before[i] for i in required))
+        outcomes = {group[i][1].action == "reconnect" for i in maximal}
+        if not required:
+            outcomes.add(self.active)
+        self.ambiguous.extend(compact(r.triple) for _, r in group)
+        self.events.extend((t, r.action, r, None) for t, r in group)
+        self.active = outcomes.pop() if len(outcomes) == 1 else None
+
+    def _record(self, t: Instant, r: Rec) -> None:
+        active = r.action == "reconnect"
+        effective = None if self.active is None else active != self.active
+        self.events.append((t, r.action, r, effective))
+        self.active = active
+
+
+@dataclass
 class ConnState:
+    acc: Account
     pair: tuple[str, str]
     connected_at: Instant | None
-    events: list[tuple[Instant, str, Rec, bool]]  # (time, "disconnect"|"reconnect", act, effective)
+    acts: list[tuple[Instant, Rec]]
+
+    def at(self, cutoff: Instant | None) -> Lifecycle:
+        if self.connected_at is None:
+            return Lifecycle(None)
+        if cutoff is not None and T.at_or_before(self.connected_at, cutoff) is not True:
+            return Lifecycle(False)
+        state = Lifecycle(True)
+        group = []
+        end = self.connected_at.end
+        for t, r in self.acts:
+            if cutoff is not None and T.at_or_before(t, cutoff) is False:
+                break
+            if T.before(t, self.connected_at) is True:
+                state.events.append((t, r.action, r, False))
+                continue
+            if group and t.start >= end:
+                state.apply(self.acc, group, cutoff)
+                group = []
+            end = max(end, t.end) if group else t.end
+            group.append((t, r))
+        if group:
+            state.apply(self.acc, group, cutoff)
+        state.ambiguous.sort()
+        return state
 
 
 def connection_state(acc: Account, pair: tuple[str, str], exclude=None) -> ConnState:
-    """Derive a Connection's history from ``connected_at`` and its disconnect and reconnect
-    acts in occurrence order, in the corrected account (8.6.6). An act that does not change
-    the derived state is reported and otherwise ignored."""
+    """Collect the lifecycle acts in the corrected account (8.6.6). Sorting by interval
+    only separates disjoint clusters. Sequence within each cluster follows 4.5.2."""
     props = acc.rs.connections.get(pair) or {}
     cat_text = acc.connected_at.get(pair, props.get("connected_at"))
     cat = T.parse_instant(cat_text) if cat_text else None
@@ -276,106 +369,108 @@ def connection_state(acc: Account, pair: tuple[str, str], exclude=None) -> ConnS
             t = acc.occurrence(r)
             if t is not None:
                 acts.append((t, r))
-    acts.sort(key=lambda x: (x[0].key, x[1].triple))
-    events = []
-    active = None
-    for t, r in acts:
-        if cat is None or T.before(t, cat) is True:
-            events.append((t, r.action, r, False))
-            continue
-        if active is None:
-            active = True
-        if r.action == "disconnect" and active:
-            active = False
-            events.append((t, r.action, r, True))
-        elif r.action == "reconnect" and not active:
-            active = True
-            events.append((t, r.action, r, True))
-        else:
-            events.append((t, r.action, r, False))
-    return ConnState(pair, cat, events)
+    acts.sort(key=lambda x: x[0].key)
+    return ConnState(acc, pair, cat, acts)
 
 
 def connection_active_at(cs: ConnState, at: Instant | None) -> bool | None:
-    """Active at an instant: connected at or before it, and the last effective lifecycle
-    act at or before it was not a disconnection (8.6.4)."""
-    if cs.connected_at is None:
-        return None
-    if at is not None and T.at_or_before(cs.connected_at, at) is not True:
-        return False
-    active = True
-    for t, kind, _r, eff in cs.events:
-        if not eff:
-            continue
-        if at is None or T.at_or_before(t, at) is True:
-            active = kind == "reconnect"
-    return active
+    return cs.at(at).active
 
 
 def materialized_properties(acc: Account, pair: tuple[str, str]) -> dict:
-    """The Connection's ``properties``: current state and most recent cycle, which MUST
-    equal the derivation (2.2.4, 8.6.6)."""
+    """The Connection's current state and most recent cycle (2.2.4, 8.6.6)."""
     cs = connection_state(acc, pair)
-    props = {"connected_at": cs.connected_at.text if cs.connected_at else None, "disconnected": False}
-    for t, kind, r, eff in cs.events:
-        if not eff:
+    state = cs.at(None)
+    props = {"connected_at": cs.connected_at.text if cs.connected_at else None,
+             "disconnected": None if state.active is None else not state.active}
+    if state.ambiguous:
+        props["ambiguous"] = state.ambiguous
+    for t, kind, r, eff in state.events:
+        if eff is False:
             continue
         if kind == "disconnect":
-            props["disconnected"] = True
-            props["disconnected_at"] = t.text
-            reason = r.values.get("reason")
-            if reason is not None:
-                props["disconnect_reason"] = reason
-            else:
-                props.pop("disconnect_reason", None)
-        else:
-            props["disconnected"] = False
+            props.pop("disconnect_reason", None)
+            props.pop("disconnected_at", None)
+            if eff:
+                props["disconnected_at"] = t.text
+                if r.values.get("reason") is not None:
+                    props["disconnect_reason"] = r.values["reason"]
+        elif eff:
             props["reconnected_at"] = t.text
+        else:
+            props.pop("reconnected_at", None)
     return props
 
 
-def history(cs: ConnState, cutoff: Instant | None) -> list[dict]:
-    """State segments of a Connection up to the cutoff (8.6.4)."""
-    if cs.connected_at is None or (cutoff is not None and T.at_or_before(cs.connected_at, cutoff) is not True):
-        return []
+def history(cs: ConnState, state: Lifecycle) -> list[dict]:
+    """State segments of a Connection with resolved history up to the cutoff (8.6.4)."""
     segs = [{"state": "active", "from": cs.connected_at.text, "to": None}]
-    for t, kind, _r, eff in cs.events:
-        if not eff or (cutoff is not None and T.at_or_before(t, cutoff) is not True):
-            continue
-        segs[-1]["to"] = t.text
-        segs.append({"state": "inactive" if kind == "disconnect" else "active", "from": t.text, "to": None})
+    for t, kind, _r, eff in state.events:
+        if eff:
+            segs[-1]["to"] = t.text
+            segs.append({"state": "inactive" if kind == "disconnect" else "active", "from": t.text, "to": None})
     return segs
 
 
-def scope_members(acc: Account, scope: Any, cutoff: Instant | None) -> set[str] | None:
-    """The members of a scope at the cutoff (2.1.5): the scope Item itself and the Items
-    reached forward from it over Connections active at the cutoff, transitively; or an
-    explicit list. None means every Item in the store (allowed only in fixtures)."""
+@dataclass
+class Membership:
+    """Possible scope members and those whose inclusion is unresolved (2.1.5, 4.5.3)."""
+    members: set[str] | None
+    uncertain: set[str] = field(default_factory=set)
+    evidence: dict[str, list[str]] = field(default_factory=dict)
+
+    def report(self, result: dict) -> None:
+        if self.uncertain:
+            result["ambiguous_scope"] = {"items": sorted(self.uncertain), "connections": self.evidence}
+
+
+def scope_members(acc: Account, scope: Any, cutoff: Instant | None) -> Membership:
+    """None means every Item in the store (allowed only in fixtures)."""
     if scope is None:
-        return None
+        return Membership(None)
     if isinstance(scope, list):
-        return {x["id"] if is_item_ref(x) else x for x in scope}
+        return Membership({x["id"] if is_item_ref(x) else x for x in scope})
     root = scope["id"] if is_item_ref(scope) else scope
-    # the members depend only on the account and the cutoff; a read asks for them more than once
     cache = acc.__dict__.setdefault("_scope_members", {})
     key = (root, cutoff.text if cutoff is not None else None)
     if key not in cache:
-        cache[key] = _reach_active(acc, root, cutoff)
-    return set(cache[key])
+        adjacency: dict[str, list[str]] = {}
+        for a, b in acc.rs.connections:
+            adjacency.setdefault(a, []).append(b)
+        cache[key] = reach_active(root, adjacency, lambda pair: connection_state(acc, pair).at(cutoff))
+    return cache[key]
 
 
-def _reach_active(acc: Account, root: str, cutoff: Instant | None) -> set[str]:
-    out: set[str] = {root}
+def reach_active(root: str, adjacency: dict[str, list[str]],
+                 state_at: Callable[[tuple[str, str]], Lifecycle]) -> Membership:
+    """Traverse possible paths, then check whether a definite path also reaches each
+    Item. Normalized scopes and listing reads use the same rule (2.1.5, 7.3.8)."""
+    reached = {root}
     frontier = [root]
-    adjacency: dict[str, list[str]] = {}
-    for (a, b) in acc.rs.connections:
-        adjacency.setdefault(a, []).append(b)
+    active: dict[str, list[str]] = {}
+    evidence = {}
     while frontier:
         n = frontier.pop()
         for m in adjacency.get(n, []):
-            if m in out:
+            state = state_at((n, m))
+            if state.active is False:
                 continue
-            if connection_active_at(connection_state(acc, (n, m)), cutoff) is True:
-                out.add(m)
+            if state.active is None:
+                evidence[(n, m)] = state.ambiguous
+            else:
+                active.setdefault(n, []).append(m)
+            if m not in reached:
+                reached.add(m)
                 frontier.append(m)
-    return out
+    if not evidence:
+        return Membership(reached)
+    certain = {root}
+    frontier = [root]
+    while frontier:
+        n = frontier.pop()
+        for m in active.get(n, []):
+            if m not in certain:
+                certain.add(m)
+                frontier.append(m)
+    return Membership(reached, reached - certain,
+                      {f"{a}->{b}": refs for (a, b), refs in evidence.items() if b not in certain})

@@ -61,7 +61,10 @@ def test_owner_acts_survive_rebuild(app):
     app.ledger.drop_claim(new, "tend", "not a request after all")
     app.projector.rebuild()
     assert app.ledger.revisions("owner_act_dropped")
-    assert app.brief("2026-11-13T09:00-08:00").lines == []
+    # The snooze and request are gone. §8.2 still requires a grounded rewrite notice.
+    notice, = app.brief("2026-11-13T09:00-08:00").lines
+    assert (notice.section, notice.claim_id) == ("Changed by my re-checks", new)
+    assert "no longer open" in notice.text and "not a request after all" in notice.text
 
 
 def test_withdraw_act(app):

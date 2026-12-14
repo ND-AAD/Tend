@@ -1,8 +1,8 @@
-# Tend: first-slice specification
+# Tend implementation contract
 
-Status: draft for review, 2026-11-11. Design rationale lives in the proposal document "Tend: architecture proposal". This file states what the first slice does, precisely enough that an implementer makes no judgment calls. Rule numbers such as (6.3.1) refer to `vendor/attedra/Attedra_Specification.md` 0.1.0.
+Updated 14 December 2026. Rule numbers refer to [Attedra 0.2.0](vendor/attedra/Attedra_Specification.md) and [design options](vendor/attedra/Design_Options.md). The [pinned reference](vendor/attedra/PINNED) is a local 0.3.2.dev1 build with guided queries. Its native storage, maintenance, chained comparisons and assistant are development profiles. Section 13 below defines how Tend uses them.
 
-## 1. Scope of the first slice
+## 1. Scope
 
 In scope:
 
@@ -13,27 +13,28 @@ In scope:
 5. Self-correction: rewrite of claims, merge of Items, rebuild of the projection.
 6. The identity gardener's detection pass and merge application.
 7. Your acts: snooze (ignore) and withdraw.
+8. Local statement queries, opt-in native projects, typed links, option previews, owner decisions, issued capture, audit and recovery.
 
-Out of scope for this slice: Slack, calendar, story detection (conflict and change stories), drafting and sending, triage model, hosting. Story detection is application policy (7.2.8) and comes with the calendar connector, where it first matters.
+Slack, calendar, automatic detection of legacy conflict stories, remote hosting and sending messages are outside this contract.
 
-## 2. Deviations from Attedra 0.1.0
+## 2. Personal projection and application policies
 
 | ID | Deviation | Where implemented |
 |---|---|---|
 | D1 | Tend rewrites its own extraction through the ledger and a rebuild; no correction record remains in the store | `ledger.py` (`supersede_claim`, `drop_claim`), `projector.py` (`rebuild`) |
 | D2 | Items are merged through the identity map at rebuild, and a wrong merge is undone the same way | `ledger.py` (`merge_items`, `unmerge`), `projector.py` |
 | D3 | Your acts survive a rebuild by meaning (target keys), not by Assertion reference; an act whose target no longer exists is dropped and logged | `projector.py` (`project_owner_act`), `app.py` (`owner_act`) |
-| D4 | Eligibility criteria will gate delegated actions (no actions in this slice) | not yet |
+| D4 | Tend does not delegate actions on personal requests. Project decisions require explicit owner review. | `app.py`, `projects.py` |
 | D5 | The source of a message's statements is its producer's correspondence stream. A GitHub repository's event log is one source with many producers (the self-description's `@producer` is each event's actor) | `ingest_mail.py` (`record`), `projector.py` (`project_message`) |
 | D6 | A rebuild erases what was known when. Each projection shows the ledger's current reading of every message as if it had been read that way from the start; the history of readings lives only in `revisions` | `projector.py` (`rebuild`), `ledger.py` (`revisions`) |
 | D7 | The store is a filtered record. A proposal the audit refuses never reaches it, so if a sender revises a value and the revision is refused, the earlier position stays in force (5.2.1). A record a rebuild sets aside (quarantine, §8.2) is missing from the store until released. The list names both, so the filter is never silent | `ingest_mail.py` (`audit`), `projector.py` (`quarantine`), `brief.py` |
 | D8 | A best reading is recorded as the source's statement. A `low_confidence` claim is asserted with the producer's stream as source like any other; the doubt is Tend's and lives in the ledger flag, not in the store | `ingest_mail.py` (`_write`) |
 
-Each projection is built only through `attedra_ref.api.Session`, and `rebuild` runs the `transition_check` read (9.5.8) afterwards. A non-empty difference list fails the rebuild and keeps the previous projection.
+The personal projection uses `attedra_ref.api.Session` with its original triple storage and 0.1.0 wire grammar. All base references crossing the new JSON boundary go through `attedra_ref.adapter`. They include `option: null`, including nested selectors, and preserve the origin format. Missing options, non-base options and lossy compact conversions cannot be resolved against this projection. A project uses a separate native session (§13).
 
 ## 3. Identifiers
 
-All Item ids are deterministic so that a rebuild reproduces the same store from the same ledger.
+Personal Item ids are deterministic so that a rebuild reproduces the same store from the same ledger.
 
 | Item | Id | Kind |
 |---|---|---|
@@ -61,7 +62,8 @@ PostgreSQL schema `ledger`. All tables are mutable by the application; every mut
 
 | Table | Columns | Notes |
 |---|---|---|
-| `meta` | `key text pk, value text` | `projection_schema` names the live projection schema |
+| `meta` | `key text pk, value text` | `projection_schema` names the live projection, `projection_profile` records the transition profile, `legacy_projection_schema` identifies an audited older store |
+| `projects` | `id text pk, schema_id uuid unique, settings jsonb, reader_profile text null` | Owner, tracked IDs, labels and synchronization signatures. Each UUID selects an isolated native schema |
 | `items` | `id pk, kind, label, keys jsonb, merged_into text null, created_at` | `keys`: exact keys (URLs, PR refs, addresses). `merged_into` is the identity map |
 | `names` | `item_id, name_norm, name, message_id, stream_id`, pk `(item_id, name_norm, message_id)` | Recorded names (§7.5) |
 | `links` | `from_id, to_id, at`, pk `(from_id, to_id)` | Projected as Connections |
@@ -243,22 +245,24 @@ Any operation marks the projection stale. `rebuild()` runs after a batch of oper
 
 ### 8.2 Rebuild
 
-1. Create schema `proj_<n+1>` and apply `vendor/attedra/reference/schema.sql` inside it.
+Startup checks that the selected schema is a Tend projection. Under the exclusive lock, an unstamped projection or one marked `attedra-base/0.2.0` must pass a compact ID check and a transition audit before use. The current stamp is `attedra-base/0.3.2.dev1`. A personal exact read resolves the entire base assertion and verifies any property or establishment support against the recorded evidence. A clean account receives the profile stamp. A discrepant account is rebuilt strictly, retaining its original schema and failing the upgrade on any replay error. An unknown profile or unverifiable audit stops startup.
+
+1. Allocate the next unused numeric `proj_<n>` schema and apply `vendor/attedra/reference/schema.sql` inside it.
 2. Create the fixed records (§5.1).
 3. Replay, in order of instant (ties by id): every message with its active claims, mapping every Item id through `merged_into` to its root; and every owner act (§8.3).
 4. Create Connections from `links`, mapped through `merged_into`, at the earliest message instant that produced them.
-5. Run `transition_check` on `scope:owner`. Any difference: drop the new schema, log the failure, keep the old projection.
-6. Set `meta.projection_schema`, drop the old schema.
+5. Run `transition_check` on `scope:owner`. A difference or an unverified unit rolls back the replay and is logged.
+6. Activate the verified projection, retain any designated legacy store and retire only the replaced Tend schema when safe.
 
 Appending a new message (`append`) runs step 3 for that message only, against the live schema. Reads at "now" are then correct. Two cases also mark the ledger stale (`meta.stale`, with `stale_reason`): a message older than the latest one projected, whose live Connections would keep a later first-seen instant, and a failed append, which re-raises with the message kept in the ledger. Supersessions, drops, merges and unmerges mark it stale too. Nothing rebuilds inside ingestion: a rebuild costs a full replay. `refresh()` rebuilds when stale and runs before every morning list and at the end of the nightly batch. Any exception during a rebuild, not only a write error, restores the previous projection.
 
 One command at a time. Every operation that writes the ledger, appends, rebuilds or reads the list runs inside `Projector.exclusive()`: a session-level PostgreSQL advisory lock (`LOCK_KEY`), re-entrant within a process and released by the server when a process is killed. A second command waits up to `TEND_LOCK_WAIT` seconds (default 300) and then raises `Busy` before recording anything, so it can simply be run again. On taking the lock a process follows `meta.projection_schema`, since another command may have swapped in a new projection and dropped the one it was using. Without this, an event appended into the old schema while another command rebuilt was dropped with that schema at the swap and missing from the list with nothing marking it (sixth review, Z1). Model calls of a mail ingest run before the lock is taken; the nightly review holds it throughout.
 
-A rebuild commits in one transaction: the schema swap (`meta.projection_schema`), the stale and unprojected markers, the `obligation_changed` entries and the `rebuild` log. A kill before the commit leaves the old projection in use and the ledger still stale, so the next rebuild redoes everything, entries included; after the commit the entries exist. Old projections are dropped after the commit, including any left by a rebuild killed before it (sixth review, Z2).
+One transaction covers projection creation, replay, transition verification, schema activation, stale and unprojected markers, change entries, logging and retirement. A kill before commit preserves the prior projection. Cleanup uses restrictive drops of known objects in the immediately preceding projection. Extra objects and external dependencies retain the old schema. A matching name alone never authorizes cleanup.
 
 The store is provably caught up with the ledger. `add_message` records each new message in `ledger.unprojected`, in the same transaction; a completed append, or a successful rebuild, clears it. A failure or an interruption (a kill, a reclaimed container, Ctrl-C) between the ledger commit and the end of the append therefore leaves a record that the store is behind, whether or not anything marked it stale. `refresh()` rebuilds when anything is unprojected, as well as when stale. `settle()` rebuilds only for unprojected messages and runs before every rewriter (the nightly review, a thread re-check, the gardener, a GitHub event) and before every list read through `refresh()`. Startup reconciles: an app opened on a ledger with unprojected messages rebuilds before serving anything. A retry of an unprojected message (the same mail or event ingested again) completes its projection instead of returning as a no-op replay. The premise is enforced at one point: `Ledger.require_caught_up`, called by every automated rewrite (`supersede_claim`, `drop_claim`, `merge_items`, `unmerge`, `delete_claims`), refuses with `BehindLedger` while anything is unprojected. The projector's own drops during a projection are exempt.
 
-Invariant: no automated rewrite (re-check, correction, merge, unmerge, drop, a record set aside, a re-derived event) ends or moves an open obligation without a visible entry on the list saying what changed and why. It is enforced once, at the rebuild that applies the rewrites: no rewrite runs while the store is behind (above), so every recorded message and owner act is already in the old projection, so the open expectations at "now" before and after the rebuild differ exactly by what the rewrites did. Each request open before and not open after (closed), or open after on another Item (moved), is logged `obligation_changed` with the rewrites recorded since the previous rebuild, in words, and listed under "Changed by my re-checks" (§10). One whose message is set aside cannot be grounded and is shown as a note instead. Two differences are not rewrites and get no entry: a request ended while the same obligation (root subject, property, obligated, party) is opened by another claim, as a re-derived GitHub event does; and a request the owner withdrew. An owner act is recorded with its unprojected marker in one transaction, so a kill before its projection is repaired by the next command like a message.
+Invariant: no automated rewrite (re-check, correction, merge, unmerge, drop, a record set aside, a re-derived event) ends or moves an open obligation without a visible entry on the list saying what changed and why. It is enforced once, at the rebuild that applies the rewrites: no rewrite runs while the store is behind (above), so every recorded message and owner act is already in the old projection, so the open expectations at "now" before and after the rebuild differ exactly by what the rewrites did. Each request open before and not open after (closed), or open after on another Item (moved), is logged `obligation_changed` with the rewrites recorded since the previous rebuild, in words, and listed under "Changed by my re-checks" (§10). A request moved onto existing qualifying evidence names both subjects and states that it is no longer open. One whose message is set aside cannot be grounded and is shown as a note instead. Two differences are not rewrites and get no entry: a request ended while the same obligation (root subject, property, obligated, party) is opened by another claim, as a re-derived GitHub event does; and a request the owner withdrew. An owner act is recorded with its unprojected marker in one transaction, so a kill before its projection is repaired by the next command like a message.
 
 Invariant: one record that cannot be projected costs that record, never the list. A rebuild that fails while replaying a message or owner act puts it in quarantine (`meta.quarantine`, revision `quarantined`) and tries again, up to `MAX_QUARANTINE` records. Quarantined records are skipped on replay and named on the list as set aside. `tend rebuild` releases the quarantine and retries everything (after a fix). A failure no record can be blamed for (the transition check, the fixed records) keeps the previous projection, and the list is served from it with the note "this list may be out of date".
 
@@ -314,15 +318,18 @@ Pairs with equal scores are ordered by the number of best readings (`low_confide
 2. **Your commitments**: other open entries obligated on the owner (`elig:<owner>`), asks first.
 3. **Waiting on others**: open entries obligated on anyone else.
 4. **Coming up**: `upcoming` entries.
-5. **Changed by my re-checks**: every request a rewrite ended or moved (§8.2), with what changed and why, for `RECENT_DAYS` from the rewrite.
-6. **Closed on my best reading**: requests no longer open only because best-reading statements (`low_confidence`) said what was asked. The closing is real in the store; the line quotes the statement and who sent it.
-7. **Could not place**: requests the audit refused (§6.3), with the sender's words, date and why. Refused statements are counted in a note, not listed. A request refused for `quote_not_in_body` is named by sender and date without the words, which are the extractor's, not the sender's.
+5. **Needs review** shows ambiguous or limited expectation standings, including uncertain snooze timing.
+6. **Changed by my re-checks**: every request a rewrite ended or moved (§8.2), with what changed and why, for `RECENT_DAYS` from the rewrite.
+7. **Closed on my best reading**: requests no longer open only because best-reading statements (`low_confidence`) said what was asked. The closing is real in the store; the line quotes the statement and who sent it.
+8. **Could not place**: requests the audit refused (§6.3), with the sender's words, date and why. Refused statements are counted in a note, not listed. A request refused for `quote_not_in_body` is named by sender and date without the words, which are the extractor's, not the sender's.
 
-Sections 6 and 7 show the last `RECENT_DAYS` = 14 days (rule `recent-v1`). Notes above the sections name records set aside by quarantine and say when the list may be out of date (§8.2). The list never hides what Tend read: an item is either open, closed on evidence, closed on a guess that says so, or could not be placed.
+Sections 7 and 8 show the last `RECENT_DAYS` = 14 days (rule `recent-v1`). Notes above the sections name records set aside by quarantine and say when the list may be out of date (§8.2). The list never hides what Tend read: an item is either open, closed on evidence, closed on a guess that says so, or could not be placed.
 
 Quiet work (rule `quiet-v2`, `brief.QUIET_DAYS` = 7): a line whose subject no recorded message has touched for at least 7 days at the cutoff gets ", untouched for N days". A message touches a subject when it carries a claim about it or is in a thread linked to it (a review, a push or a reply that maps to no claim still counts). Activity is read once per list. It is derived at read time from the ledger, changes no section, and is never written to the store as a deadline; overdue stays the store's own standing.
 
-Each line: label of the subject, the property in words, the deadline (or, when the audit could not check it, the sender's words with "(date not checked)"), who asked, and `(my best reading)` for low-confidence claims. Grounding: every line holds exact references (the unit and `began.record` for open entries, the expectation and the closing statement for section 5, the message for section 6). All must resolve through the `exact` read; a line whose references do not resolve is omitted and logged.
+Each line: label of the subject, the property in words, the deadline (or, when the audit could not check it, the sender's words with "(date not checked)"), who asked, and `(my best reading)` for low-confidence claims. Each open line cites the exact property and recorded beginning where available. Section 7 requires fulfilled standing and the actual qualifying evidence from `fulfilled_by`. A matching guess from a different party cannot close a snoozed request. Sections 6 and 8 cite the originating message. References that do not resolve are logged. The JSON brief exposes all selectors and claim IDs.
+
+Named projects follow the personal sections. Each project reports unmet and ambiguous duties with support, proposed values and basis, along with requirement conflicts and pending combinations. The brief shows up to five disagreements on issued evidence and discloses the total. A missing project or failed project read produces a notice. The personal list remains available.
 
 ## 11. Configuration
 
@@ -345,4 +352,31 @@ Real PostgreSQL, no mocks of the engine. Model calls go through `llm.Resolver` a
 11. The fourth review (tests/test_fourth_review.py): the visibility invariant as a property over every rewrite path (a moved request, a statement moved onto a request, a merge, an unmerge, a drop, a set-aside record, an evidence re-check, the sample, a re-derived GitHub event); the sample never moves a confident request; a delivery that meets its own request is not evidence; a request with a non-verbatim quote is named; a comment on a pull request is the pull request; five arrival orders of one issue's events give one list; closed history costs the list nothing.
 12. The fifth review (tests/test_fifth_review.py): a rewrite after a failed append is shown; a retry, a list read and a restart each complete an interrupted append; a rewrite while the store is behind is refused; the property of item 11 holds with a message whose append failed or was interrupted before each rewrite; a late GitHub event never deletes claims it cannot regenerate; an earlier met request does not explain a new delivery to a wrong pick.
 13. The sixth review (tests/test_crash_and_concurrency.py, tests/crash/): a real child process killed before a sampled SQL statement (every statement with `TEND_SWEEP=all`) of a mail request, a GitHub review request, a late GitHub close, an owner withdraw and a nightly re-check leaves a true list for the next command and after a retry; an event ingested while another command rebuilds waits and is listed; a command that cannot get the ledger records nothing; a process follows a projection another command swapped in; a rebuild's change entries commit with its swap; a killed late GitHub event or owner withdraw leaves no contradictory or missing line.
-10. From the second review: a re-requested review reappears; a merged PR, or an issue closed by someone else, leaves the list; a reopened and reassigned issue returns; evidence before `setup_at` qualifies; candidates are filtered by kind; a colliding name never drops a request; the review queue rewrites a confident pick made doubtful; the gardener ignores a shared correspondent and remembers its verdicts.
+14. From the second review: a re-requested review reappears; a merged PR, or an issue closed by someone else, leaves the list; a reopened and reassigned issue returns; evidence before `setup_at` qualifies; candidates are filtered by kind; a colliding name never drops a request; the review queue rewrites a confident pick made doubtful; the gardener ignores a shared correspondent and remembers its verdicts.
+
+
+## 13. Coordination profile
+
+### 13.1 Two accounts
+
+The ledger is authoritative for personal messages, claims, identity and owner acts. The native account is authoritative for project submissions and decisions. Never run a triple session against a native schema or replace a personal projection with an archive conversion. A schema belongs to one trusted local owner and one complete dependency bundle. A project name, item filter or participant perspective confers no authority. The host must authorize the whole bundle.
+
+### 13.2 Synchronization
+
+Personal studies are detached and ephemeral. A project synchronizes selected statement claims before evidence reads, reviews and the morning list. Root resolution, active claims and event contexts follow §5. The stream and message context retain their original identifiers. Tend records membership separately. No thread edge implies a carry rule. Only explicit typed references and rules can transport a claim. Uncertain statements and quarantined messages are omitted with notice. Personal expectations and owner acts are never projected as project evidence.
+
+A per-quad signature records the last synchronized content. New submissions, corrections, erroneous withdrawals of misread evidence and the signature update share one transaction. A correction changes the reconstructed reading, while exact reads preserve the submitted version. Repeated synchronization does not reissue unchanged evidence. The ledger retains every personal rewrite, even if several were batched together between project reads.
+
+The clock maps the beginning of an offset-bearing event interval to integer Unix nanoseconds and uses its last nanosecond for an inclusive cutoff. Equal starts remain tied. Native readings with overlapping coarse instants have less temporal information than the personal engine. Unsupported precision is refused. No database admission number decides event order.
+
+### 13.3 Review, recording and recovery
+
+An owner file can import resolved records, never an automatic directive. Only an explicit owner command with a matching digest can freeze the reviewed difference. A recommendation, simulated change, inbox handoff or authorized proposal issuance leaves base duties unchanged. An obligation can be captured by qualifying issued evidence, explicitly released or deprived of support by cancellation. When several directives support the same unit, refuse a single-directive release. Historical cutoffs preserve prior standing.
+
+The brief groups active duties by expectation identity. Each row retains the first directive and duty number for existing clients. `supporting_decisions` lists each supporting directive, its option, original duty number, status, proposal and evidence. Connection duties expose `act.kind` as `connect` or `disconnect` and name both endpoints.
+
+New projects carry the reader profile `attedra-native/0.3.2.dev1`. First access to an unstamped project locks the row and rebuilds the derived indexes and version 5 checkpoint. A successful replay audit, profile change and revision log share the transaction. A failed upgrade rolls back before synchronization. An unknown profile is refused.
+
+All native writes run through `NativeSession`. Indexed reads supply dependency candidates. The maintained periods and replay audit establish the comparison history. Full replay remains available when incremental maintenance cannot prove that work is reusable. Restore requires an independently trusted digest, matching owner and tracked ledger evidence, and an unused project name. Approval logs and inboxes have independent retention requirements.
+
+See [Project coordination](COORDINATION.md) for input examples, application boundaries, commands and known limits. The tests in `test_native_upgrade.py`, `test_shared_work.py`, `test_question_scope.py`, `test_projects.py`, `test_coordination_cli.py`, `test_upgrade.py`, `test_wire.py` and `test_current_inputs.py` exercise this contract.

@@ -388,6 +388,12 @@ def _expectation_periods(acc: Account, rec: Rec, prop: str, view: View | None, s
     ps, _ = e.periods(prop, cutoff)
     if not ps:
         return []
+    ties = e.correction_ties(prop, cutoff)
+    if ties:
+        records = [assertion_ref(t) for t in sorted(t for ts in ties.values() for t in ts)]
+        lists = [_expectation_periods(branch.acc, branch.rec, prop, branch.view, sched)
+                 for branch in e.correction_resolutions(ties)]
+        return _merge_period_lists(lists, records)
     cands, _ = e.candidates(prop, cutoff)
     definite = [c for c in cands if c.status is True]
     maybe = [c for c in cands if c.status is None]
@@ -1583,6 +1589,8 @@ def _check_definite(c: dict, act: str, kind: str | None, baseline: bool, policy:
     for k in ("at", "record", "cause") + (("policy",) if act == "end" else ()):
         if k not in c:
             _fail(f"a definite @period carries {k!r} (7.6.4, 7.6.5)")
+    if not isinstance(c["cause"], str):
+        _fail("`cause` is a string (7.6.4, 7.6.5)")
     if c["at"] is None:
         if not (act == "end" and c.get("cause") in NO_TIME_CAUSES and no_period):
             _fail("`at` is null only in the end act of a story with no period (7.6.6, 7.6.12)")
@@ -1603,8 +1611,6 @@ def _check_definite(c: dict, act: str, kind: str | None, baseline: bool, policy:
         _check_refs(c["matched_by"], "`matched_by`")
         if baseline and c.get("cause") not in ("alignment", "fulfillment"):
             _fail("matched_by belongs to an alignment or fulfillment end (7.6.5)")
-    if not isinstance(c["cause"], str):
-        _fail("`cause` is a string (7.6.4, 7.6.5)")
     if "tied" in c and not (isinstance(c["tied"], list) and c["tied"]):
         _fail("`tied` lists the records the transition is tied with (7.6.6)")
     for t in c.get("tied") or []:
@@ -1615,7 +1621,7 @@ def _check_definite(c: dict, act: str, kind: str | None, baseline: bool, policy:
         if baseline and kind is not None and c["cause"] not in END_CAUSES[kind]:
             _fail(f"{c['cause']!r} is not a baseline end cause of a {kind} (7.6.5)")
         if kind == "expectation" and baseline and c["cause"] == "fulfillment":
-            if c.get("timeliness") not in TIMELINESS or "interpretation" not in c:
+            if not isinstance(c.get("timeliness"), str) or c["timeliness"] not in TIMELINESS or "interpretation" not in c:
                 _fail("a fulfillment end carries timeliness and interpretation (7.6.5)")
             if c["interpretation"] is not None and not _policy_shape(c["interpretation"]):
                 _fail("`interpretation` is null or {name, version} (7.6.5)")
@@ -1658,7 +1664,8 @@ def check_content(c: Any, act: str, kind: str | None, policy: Any, allow_null: b
         return
     if "limitation" in c:
         allowed = {"limitation", "records", "interpretation"} | ({"policy"} if act == "end" else set())
-        if set(c) - allowed or c.get("limitation") not in LIMITATION_REASONS or not isinstance(c.get("records"), list):
+        if set(c) - allowed or not isinstance(c["limitation"], str) or c["limitation"] not in LIMITATION_REASONS \
+                or not isinstance(c.get("records"), list):
             _fail("a limitation @period is {limitation, records} with a 7.6.6 reason")
         if (c["limitation"] == "interpretation_unavailable") != ("interpretation" in c):
             _fail("only interpretation_unavailable carries `interpretation` (7.6.6)")

@@ -30,7 +30,10 @@ def test_merge_fulfils_split_expectation(app):
     merged = gardener.run(app.ledger, app.cfg, app.projector, judge)
     assert merged == [(a, b, "scripted judgement")]           # the older Item survives
     assert app.ledger.root(b) == a
-    assert app.brief(when).lines == []
+    notice, = app.brief(when).lines
+    assert notice.section == "Changed by my re-checks"
+    assert "no longer open" in notice.text and "I merged Q4 board deck into Acme deck" in notice.text
+    assert not app.projector.open_now()
 
 
 def test_judge_says_different(app):

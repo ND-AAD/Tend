@@ -1,8 +1,10 @@
 # Attedra Specification
 
-**Version 0.1.0 (preliminary)**
+**Version 0.2.0 · 12 December 2026**
 
-Attedra is a data model that follows the changes and conflicts in what several sources assert about the same things, and from those assertions builds the record of a project. It stores every statement with three coordinates (what it describes, when it applies, who says so), neither overwrites statements nor ranks their sources, and derives from that structure answers to the questions that matter in multi-party work: what changed, who disagrees, what was reviewed, what was expected, what was fulfilled, what was withdrawn, and what still needs attention.
+This edition includes [§13 Design options](Design_Options.md). Sections 1–12 give the common rules and base examples. Section 13 defines how they apply to a selected design and takes precedence where it changes a rule. An omitted option in a base example or a 0.1.0 fixture abbreviates explicit null. Native writes and references must always include the coordinate. The [conformance report](CONFORMANCE.md) distinguishes the specification from the operations tested in the accompanying software.
+
+Attedra is a data model that follows the changes and conflicts in what several sources assert about the same things, and from those assertions builds the record of a project. It stores every statement with four coordinates (what it describes, when it applies, who says so and on which design line), neither overwrites statements nor ranks their sources, and derives from that structure answers to the questions that matter in multi-party work: what changed, who disagrees, what was reviewed, what was expected, what was fulfilled, what was withdrawn, and what still needs attention.
 
 This specification defines the model's three primitives, its value and time semantics, its expectation and story semantics, its write and lifecycle operations, the reads a conforming implementation must provide, its integrity rules, and its conformance and version claims. Rule identifiers of the form **n.m** are stable and are the targets of the conformance fixtures that accompany this document.
 
@@ -20,7 +22,7 @@ The words MUST, MUST NOT, SHOULD and MAY have their customary normative meanings
 2. *The record never ranks its authors.* When sources disagree, the model keeps every position and reports the disagreement. A decision is a recorded act of review; it does not make a value true, and it does not end a disagreement. Only aligned source evidence (aligned under the comparison that applies to it, 7.2.4, 7.3.8), the end of one side's position (by withdrawal or, for a requirement, by fulfillment), or a correction showing that the disagreement was never in the record does that.
 3. *The record grows; it does not rewrite.* A later assertion never erases an earlier one. Withdrawal, correction, reconciliation and review are new attributed records. The single exception is the permanent removal of a misrecorded entry that nothing yet depends on. It requires an explicit direction and a confirmation, and nothing of the entry remains afterwards (§8).
 
-**1.3 Supported scope.** This release supports: the three primitives and their identity rules (§2); source attribution, evidence and eligibility (§3); dated events, participant-bound milestones, distribution histories and explicit evaluation frames (§4); typed values with per-property carry-forward, explicit emptiness and whole-value replacement of structured properties (§5); expectations with timing, value and source qualification, independent support, fulfillment and explicit withdrawal (§6); change and conflict stories, recorded review, related stories, reconstructed history, project-wide normalization, the recorded beginning and end of every unit of work, and ending policies (§7); writes, genuine revision, correction, confirmed removal and relationship lifecycle (§8); the required reads (§9); integrity, validation, extension handling and conformance (§10).
+**1.3 Supported scope.** This release supports: the three primitives and their identity rules (§2); source attribution, evidence and eligibility (§3); dated events, participant-bound milestones, distribution histories and explicit evaluation frames (§4); typed values with per-property carry-forward, explicit emptiness and whole-value replacement of structured properties (§5); expectations with timing, value and source qualification, independent support, fulfillment and explicit withdrawal (§6); change and conflict stories, recorded review, related stories, reconstructed history, project-wide normalization, the recorded beginning and end of every unit of work, and ending policies (§7); writes, genuine revision, correction, confirmed removal and relationship lifecycle (§8); the required reads (§9), integrity, validation, extension handling and conformance (§10), and design options, directives and evidence of capture (§13).
 
 Not supported in this release, and declared as limitations in §11: one expectation shared by several obligated sources as a single record; identity continuity when a thing is replaced, transformed or reassembled; any universal personal-identity, organizational authorization, notification or full-history replay facility.
 
@@ -28,7 +30,7 @@ Not supported in this release, and declared as limitations in §11: one expectat
 
 - *Items* are the things: Door 101, the schedule, the specification, the minutes, the architect's milestone, the instruction.
 - *Connections* are untyped directional links between Items: the schedule lists Door 101; the project contains the schedule.
-- *Assertions* are the statements. Each is identified by three Item references and carries values:
+- *Assertions* are the statements. The example shows the three Item references common to base submissions and omits the null option.
 
 ```
 (Door 101, Architect 100% DD, Schedule A-601)      values: { finish: "paint" }
@@ -134,18 +136,19 @@ The properties hold the current state and the most recent cycle. The complete hi
 
 ### 2.3 Assertions
 
-**2.3.1** An Assertion is the complete record identified by three Item references and carrying values:
+**2.3.1** An Assertion has the following fields. The first four identify it.
 
 | Field | Meaning |
 |---|---|
 | `item` | The Item the Assertion describes. |
 | `context` | The Item that supplies the temporal and interpretive setting (§4): for a statement, the dated event or milestone publication at which its source issued it (4.2.4); for an expectation, its expectation context; for an act, the dated event at which it was taken. |
 | `source` | The Item that makes the statement: the communication carrying it (§3), or the act or story Item itself for a self-attributed record (3.1.4). |
-| `values` | An object of property values and reserved members (§5, 2.4.4). |
+| `option` | Null for base, otherwise one Item identifying a design line or work address (§13.1). |
+| `values` | An object of property values and reserved members (§5, 2.4.4), or null for a whole-Item empty statement or required removal (§13.3). |
 | `recorded_at` | Optional bookkeeping: when the implementation recorded the Assertion. Never used to order, select or rank Assertions. |
 | `recorded_by` | Optional bookkeeping: the operator or process that recorded it. Never used as the source. |
 
-**2.3.2 Identity.** The triple (`item`, `context`, `source`) is the Assertion's sole identity and MUST be unique, enforced at the storage layer. Every coordinate is a single Item reference. There is no fourth coordinate and no additional version dimension; an implementation that needs "the same triple twice" needs a different context or source, both of which are Items and can be created.
+**2.3.2 Identity.** The quad (`item`, `context`, `source`, `option`) is the sole Assertion identity. Storage MUST enforce uniqueness, including when the option is null. A new issue on the same line uses a new context. A list of options cannot occupy the fourth coordinate.
 
 **2.3.3** Shared coordinates are ordinary: many Assertions share a source, many share a context, and distinct contexts may carry equal instants (4.5). None of those shared values identifies an Assertion.
 
@@ -153,13 +156,13 @@ The properties hold the current state and the most recent cycle. The complete hi
 
 ### 2.4 References and reserved members
 
-**2.4.1 Exact Assertion reference.** An Assertion is referenced by all three of its coordinates:
+**2.4.1 Exact Assertion reference.** An Assertion is referenced by all four coordinates.
 
 ```
-{ "@ref": "assertion", "item": "door-101", "context": "arch-100dd", "source": "a-601" }
+{ "@ref": "assertion", "item": "door-101", "context": "arch-100dd", "source": "a-601", "option": null }
 ```
 
-A reference resolves to exactly that record. It never resolves to a value-equal Assertion, to another source's Assertion about the same subject, or to a replacement. Implementation row identifiers MAY exist as aliases that resolve to the triple; they are not a public identity.
+A reference resolves to exactly that record. It never resolves to a value-equal Assertion, to another source's Assertion about the same subject, or to a replacement. Implementation row identifiers MAY exist as aliases that resolve to the quad; they are not a public identity.
 
 **2.4.2 Item, artifact and connection references.**
 
@@ -176,18 +179,18 @@ An artifact reference identifies a retrievable supporting document at a specific
 - `"property": "finish"` selects one named property of the referenced Assertion.
 - `"support": { ...expectation reference... }`, on a reference to a supporting act, selects that act's support of the named expectation (6.3). When `support` is present, `property` names a property of the supported expectation, and the reference selects the act's support of that one property.
 
-**2.4.4 Reserved members.** Object keys beginning with `@` are reserved for the model. The defined members, and where each may appear, are:
+**2.4.4 Reserved members.** The table includes by reference the new action names and typed members of §§13.3, 13.7 and 13.11 for native records. Legacy extension names retain their original meaning (§13.1). Object keys beginning with `@` are reserved for the model. The defined members, and where each may appear, are:
 
 | Member | Appears in | Defined in |
 |---|---|---|
 | `@ref` | any reference object | 2.4.1–2.4.2 |
-| `@action` | act Assertions; values `establish`, `reaffirm`, `withdraw`, `review`, `detect`, `reconcile`, `reinterpret`, `correct`, `ignore`, `disconnect`, `reconnect`, `begin`, `end` | §6–§9 |
+| `@action` | act Assertions, including §13.11 controls and the values `establish`, `reaffirm`, `withdraw`, `review`, `detect`, `reconcile`, `reinterpret`, `correct`, `ignore`, `disconnect`, `reconnect`, `begin`, `end` | §6–§9 |
 | `@targets` | every act | 6.3, 6.7, 7.3, 7.4, 7.6, 7.7, 8.3, 8.6, 9.5.6 |
 | `@basis` | every act | 3.2, 5.5.5, 7.2, 7.4 |
 | `@party` | every act | 3.2.1 |
 | `@outcome` | review (`change_required`, `no_change`); reconcile (`split`, `continuous`, `boundary`, `reconstructed`, `revise`, `adopt_policy`); correct (`replace`, `erroneous`, `relocated`) | 7.3, 7.4, 7.6.10, 7.7.3, 8.3 |
 | `@corrected` | correct | 8.3 |
-| `@effective` | establish, reaffirm, withdraw, review, ignore, reinterpret; reconcile with outcome `adopt_policy` | 7.3.8, 7.7.3, 8.4 |
+| `@effective` | §13.11 controls except scope acts, establish, reaffirm, withdraw, review, ignore, reinterpret; reconcile with outcome `adopt_policy` | 7.3.8, 7.7.3, 8.4 |
 | `@establishes`, `@reaffirms` | review | 7.4.1 |
 | `@frame` | detect, review, reconcile; its keys `policy` and `policy_version` on detect and reconcile only; its key `normalization` only beside a `null` interpretation, for an interpretation in force that was ambiguous | 5.5.5, 7.7.2, 7.7.3 |
 | `@interpretation` | reinterpret | 7.3.8 |
@@ -296,7 +299,7 @@ definition: { "@context": { "role": "milestone",
 
 ### 4.2 Instants, occurrence and recording time
 
-**4.2.1** An instant carries an explicit UTC offset and is written at the precision the record supports: a date, in the date-with-offset form of XML Schema `date` (`2026-05-14-07:00`); a time of day to the minute, in ISO 8601 extended format with an offset (`2026-05-14T09:45-07:00`); or a time of day to the second or finer, in RFC 3339 form (`2026-05-14T09:45:00-07:00`). It is retained at the precision written. An instant denotes the interval its precision covers, which includes its start and excludes its end: a date covers that whole local day, up to but not including the start of the next day; a minute covers that whole minute, up to but not including the next minute.
+**4.2.1** Use ASCII digits and match the entire string. A date offset ranges from −14:00 through +14:00 inclusive. An instant carries an explicit UTC offset and is written at the precision the record supports: a date, in the date-with-offset form of XML Schema `date` (`2026-05-14-07:00`); a time of day to the minute, in ISO 8601 extended format with an offset (`2026-05-14T09:45-07:00`); or a time of day to the second or finer, in RFC 3339 form (`2026-05-14T09:45:00-07:00`). It is retained at the precision written. An instant denotes the interval its precision covers, which includes its start and excludes its end: a date covers that whole local day, up to but not including the start of the next day; a minute covers that whole minute, up to but not including the next minute.
 
 **4.2.2** Three times are distinct and MUST NOT be conflated: the *occurrence* time of an event or publication; any *effective* time an act declares for itself (`@effective`, 8.4); and the *recording* time at which the implementation stored the record (`recorded_at`). Recording time is bookkeeping and is never used to order evidence, select an applicable value, break a tie or establish precedence.
 
@@ -370,6 +373,7 @@ Publication, distribution and self-description Assertions are records of what ha
 
 | Frame input | Meaning |
 |---|---|
+| `design` | Required in native frames. The registered or explicit choice of evidence under §13.4. Legacy frames resolve to base. |
 | `scope` | The scope Item or explicit member list (2.1.5). |
 | `cutoff` | An instant, a milestone reference, or `"now"`. Evidence whose occurrence time is not at or before the cutoff (4.2.5) is excluded; evidence whose relation to the cutoff is unspecified makes the affected result ambiguous. `"now"` resolves once, to the evaluation instant at a precision no coarser than the second, which the result reports. A milestone cutoff resolves to its publication instant; a planned milestone, or one with competing publication instants, cannot be a cutoff, and the read returns a limitation. |
 | `perspective` | `"record"` (default: the complete record) or a participant Item reference. With a participant, only what had been distributed to that participant by the cutoff (4.4.2) is considered. That covers statements: every Assertion that is neither an act nor an expectation. It also covers acts whose source is a communication, which count only once that communication's issuance had been distributed to the participant. An act is recognised as recorded from a communication by its `@issuance` (3.2.1). An act without `@issuance` is evaluated as one recorded without a communication, whatever its source, so a writer who omits a required `@issuance` makes the act count in every perspective. Expectations follow their supports, which are acts. Acts recorded without a communication (self-attributed, or sourced from a party or process Item, 3.1.4) are evaluated as in the record perspective. So are corrections, detections and reconciliations, whatever their source. Begin and end acts are not read in a participant perspective; reads compute the periods in it (7.6.14). A distributed act applies at its own effective time. A later distribution of earlier evidence or acts changes the participant's account as backfill does. The result identifies what it excluded. Perspective restricts which statements and acts count; it does not restrict chronology. A milestone's publication instant, and with it the occurrence time of the Assertions at that milestone, a milestone deadline (6.2.4) and a milestone cutoff, are the same in every perspective; the publication Assertion's own property values count in a participant's view only once it was distributed to them (4.4.2). |
@@ -480,7 +484,7 @@ When both values are objects other than references, the result additionally list
 
 **6.1.4** One expectation has one obligated source. A requirement that two named documents each show the same value is two expectations, one per source, each fulfilled by its own evidence. One act may establish both (6.3) and one act may withdraw both (6.7).
 
-**6.1.5** An expectation is retained after fulfillment, after withdrawal and after it ends. It remains referenceable by its exact triple and inspectable in historical frames.
+**6.1.5** An expectation is retained after fulfillment, after withdrawal and after it ends. It remains referenceable by its exact quad and inspectable in historical frames.
 
 ### 6.2 Timing scope
 
@@ -520,7 +524,7 @@ values: { "@action": "establish",
 
 ### 6.4 Value requirements
 
-**6.4.1** Each property of an expectation's values is one of:
+**6.4.1** A required whole-Item removal has the separate null form in §13.3. Otherwise each property of an expectation's values is one of:
 
 | Form | Meaning |
 |---|---|
@@ -595,7 +599,7 @@ values: { "@action": "withdraw",
 - Withdrawing a support, or a support's coverage of one property, ends that support only. The expectation or property remains in force while another support covers it.
 - Withdrawing an expectation, or one of its properties, ends that requirement outright, whatever other supports exist. It withdraws every support that covers the requirement at the withdrawal's effective time. It also withdraws every support that occurred at or before the withdrawal and takes effect later. Only a support that occurs after the withdrawal and takes effect after the withdrawal's effective time begins a new in-force period (6.3.3). The other properties remain open and are reported as the remaining open work. Once every property has been withdrawn, the expectation is not in force, although its supports are not themselves withdrawn.
 
-**6.7.3** One withdrawal may target several Assertions about several Items. The withdrawal's own triple has one Item in each coordinate; the multiplicity is in `@targets`. The target set is fixed when the withdrawal is recorded; it never grows to include later records.
+**6.7.3** One withdrawal may target several Assertions about several Items. The withdrawal's own quad has one Item in each of the first three coordinates and one option or null; the multiplicity is in `@targets`. The target set is fixed when the withdrawal is recorded; it never grows to include later records.
 
 **6.7.4** A withdrawal may target a statement. When the most recent Assertion carrying a property is withdrawn and no later Assertion re-asserts it, the property has no current value from that source (5.6.1 `withdrawn`). An older superseded value is not revived; reinstating it requires a new Assertion. Withdrawing an already superseded Assertion changes no current value.
 
@@ -777,7 +781,7 @@ values: { "@action": "review",
 
 - a conflict story, identified by its story Item (7.2.2);
 - a change story, identified by its story Item (7.2.3);
-- one property of an expectation, identified by the expectation's exact triple and the property name. No Item is created for it; an act refers to it by an exact reference to the expectation with a `property` selector (2.4.3).
+- one property of an expectation, identified by the expectation's exact quad and the property name. No Item is created for it; an act refers to it by an exact reference to the expectation with a `property` selector (2.4.3).
 
 A story is a unit once it is recorded (7.2.8). An Item whose detections do not form one conflict story or one change story (7.2.2, 7.2.3) is not a unit; reads report it among their limitations (9.6.1). An expectation property is a unit from the first support that covers it (6.3.1).
 
@@ -815,9 +819,11 @@ An expectation property's `fulfillment` end also carries `timeliness` (`on_time`
 
 An end act's `@period` carries `policy` beside an ambiguous or limitation content too.
 
-When several records cause one transition, being at one instant with no sequence evidence ordering them (4.5.2), and every order of them gives the transition the same time and cause, the transition cites all of them: `record` is the list of their exact references, ordered by `item` id, then `context` id, then `source` id, comparing ids by Unicode code point. Two sides reissued at the same milestone that together produce alignment, two sides that began disagreeing at the same milestone, and two qualifying Assertions at one issuance that both fulfill a property are examples. The list's order is for determinism only: it is not sequence evidence, and it ranks nothing (I-12). A transition caused by one record gives that record alone, not a list. Where an order of the tied records would change the transition's time or cause, or whether it occurs, as with two tied Assertions of one source that assert different values (4.5.3), the content is ambiguous instead.
+When several records cause one transition, being at one instant with no sequence evidence ordering them (4.5.2), and every order of them gives the transition the same time and cause, the transition cites all of them: `record` is the list of their exact references, ordered by `item` id, then `context` id, then `source` id, then `option` (null first), comparing ids by Unicode code point. Two sides reissued at the same milestone that together produce alignment, two sides that began disagreeing at the same milestone, and two qualifying Assertions at one issuance that both fulfill a property are examples. The list's order is for determinism only: it is not sequence evidence, and it ranks nothing (I-12). A transition caused by one record gives that record alone, not a list. Where an order of the tied records would change the transition's time or cause, or whether it occurs, as with two tied Assertions of one source that assert different values (4.5.3), the content is ambiguous instead.
 
 Where a story's standing is ambiguous at the instant of a transition because the transition is tied with another record and no sequence evidence orders them (7.3.1, 7.3.6), the definite content carries `tied`: exact references to the records it is tied with. At a cutoff at which `at` is at or before the cutoff but not before it (4.2.5), whether the transition has occurred is ambiguous. Once `at` is before the cutoff, it has occurred.
+
+When two expectations leave a disagreement at the same instant, use §4.5.2 to determine which departure first ended it. Where fulfillment and withdrawal can each come first, preserve both candidate causes and their exact evidence. The common end time and ended standing remain definite. Where every order gives the same cause, cite all qualifying records under the preceding rule. A change to an identifier cannot change the cause.
 
 **7.6.7 Where the acts are recorded.** A story's begin and end acts are Assertions on the story Item, self-attributed like the detections that maintenance records: `(story, <event context>, story)` (7.2.1, 3.1.4). An expectation property whose first period is nested under exactly one story (7.6.15), because a review of that story began it, is part of that story, its middle: its begin and end acts, and the revisions of them (7.6.10), are Assertions on that story Item in the same form, `(story, <event context>, story)`. Any other expectation property, such as one established directly from minutes (1.4), or one whose first period was begun by a review that targets several stories and so is nested under each, keeps acts of its own: each begin or end act is an Assertion on its own act Item, self-attributed like a reconciliation (7.3.3). The location is fixed when the property's first act is recorded, and every later act of the property, in any period, is recorded in the same place, even if backfill or a correction later changes which support began its first period. Where, when that first act is recorded, it is ambiguous whether the first period has exactly one parent, or the first period's beginning is a limitation (7.6.6), the property keeps acts of its own. Each act's context is a dated event, whose time is the act's provenance (7.6.8). An end act recorded under an ending policy (7.7.5) may be placed in any of these ways, or may name as its source the process that recorded it (3.1.4). Reads find every begin and end act, and every revision, by its target, so where an act is recorded never changes a result: reads, nesting (7.6.15) and what remains (9.5.7) mean the same wherever a property's acts are held.
 
@@ -909,11 +915,11 @@ I-17 holds only where the interpretation is available.
 
 ### 8.1 Ordinary writes
 
-**8.1.1 Insert.** Writing an Assertion whose triple is unoccupied records it after validation (10.2).
+**8.1.1 Insert.** Writing an Assertion whose quad is unoccupied records it after validation (10.2).
 
-**8.1.2 Identical replay.** Writing an Assertion whose triple is occupied by a record with identical content is a successful no-op with no effect. Content is identical when `values` are equal under literal comparison (5.5.1) after normalization (5.3.2), including every reserved member. Domain equivalence under an interpretation is not identity.
+**8.1.2 Identical replay.** Writing an Assertion whose quad is occupied by a record with identical content is a successful no-op with no effect. Content is identical when `values` are equal under literal comparison (5.5.1) after normalization (5.3.2), including every reserved member. Domain equivalence under an interpretation is not identity.
 
-**8.1.3 Changed content at an occupied triple is rejected.** An ordinary write MUST NOT replace, merge into, or patch an existing Assertion. The implementation returns an explicit `occupied` failure identifying the existing record. Omitting properties in the incoming write is not permission to merge.
+**8.1.3 Changed content at an occupied quad is rejected.** An ordinary write MUST NOT replace, merge into, or patch an existing Assertion. The implementation returns an explicit `occupied` failure identifying the existing record. Omitting properties in the incoming write is not permission to merge.
 
 **8.1.4** A genuine revision by a source is a new Assertion at a new context: the dated event or milestone publication of the revised issuance. The earlier Assertion remains the source's position at its own context.
 
@@ -939,7 +945,7 @@ I-17 holds only where the interpretation is available.
 ```
 (Correction 9, Correction 2026-05-15T10:30-07:00, Import-review-log)
 values: { "@action": "correct",
-          "@targets":  [ { "@ref": "assertion", "item": "door-101", "context": "arch-100dd", "source": "a-601" } ],
+          "@targets":  [ { "@ref": "assertion", "item": "door-101", "context": "arch-100dd", "source": "a-601", "option": null } ],
           "@outcome":  "replace",
           "@corrected": { finish: "paint", hardware: "HW-2", dimensions: { width: 900, height: 2100 } },
           "@basis":    [ { "@ref": "artifact", "id": "a-601-rev-3.pdf", "edition": "rev 3" } ],
@@ -970,7 +976,7 @@ values: { "@action": "correct",
 
 ### 8.4 Effective time of an act
 
-**8.4.1** Establish, reaffirm, withdraw, review, ignore and normalization (`reinterpret`) acts, and reconciliations with outcome `adopt_policy`, take effect at their context's occurrence time, unless their values carry `@effective`, in which case they take effect at that instant. `@effective` never precedes the act's occurrence time. A write is rejected under 10.2.7 only when its `@effective` is before the occurrence time (4.2.5). An `@effective` whose order with the occurrence time is unspecified, such as the date of an act that occurred at 10:00 that day, is accepted at the precision written (4.5.1), and a read whose result depends on that order reports it as ambiguous (4.5.3). Disconnect and reconnect acts take effect at their context's occurrence time. Normalizations and `adopt_policy` reconciliations are events in the work: they apply from their effective time and never rewrite what preceded it (7.3.8, 7.7.3). Detections, the other reconciliations, corrections, and begin and end acts are recorded interpretations of the record, not events in the work: their outcomes apply to event-time reads at every cutoff (7.2.4, 7.3, 7.6.8, 8.3.3), and their own time is provenance and the time of their recorded basis.
+**8.4.1** The declarations, registration, consideration, retirement, directive and assumption acts of §13, establish, reaffirm, withdraw, review, ignore and normalization (`reinterpret`) acts, and reconciliations with outcome `adopt_policy`, take effect at their context's occurrence time, unless their values carry `@effective`, in which case they take effect at that instant. `@effective` never precedes the act's occurrence time. A write is rejected under 10.2.7 only when its `@effective` is before the occurrence time (4.2.5). An `@effective` whose order with the occurrence time is unspecified, such as the date of an act that occurred at 10:00 that day, is accepted at the precision written (4.5.1), and a read whose result depends on that order reports it as ambiguous (4.5.3). Connect, disconnect and reconnect acts take effect at their context's occurrence time. Normalizations and `adopt_policy` reconciliations are events in the work: they apply from their effective time and never rewrite what preceded it (7.3.8, 7.7.3). Detections, the other reconciliations, corrections, and begin and end acts are recorded interpretations of the record, not events in the work: their outcomes apply to event-time reads at every cutoff (7.2.4, 7.3, 7.6.8, 8.3.3), and their own time is provenance and the time of their recorded basis.
 
 ### 8.5 Permanent removal
 
@@ -990,7 +996,7 @@ Begin and end acts reference the records that began and ended their periods (7.6
 
 **8.5.4 Confirm.** The confirm step takes the plan identifier. The implementation revalidates that the target still exists unchanged and that the dependent set is still empty, then removes the target atomically. If anything changed since the plan, the confirm step is rejected and a new plan is required. Cancelling, or a failure during removal, leaves the record untouched. Cancelling or confirming a plan ends it; a later confirm of that plan is rejected. Revalidation covers the target and every record the impact test examined (8.5.2(c)); a change to any of them rejects the confirm.
 
-**8.5.5 After removal.** Nothing of the removed entry is retained: no values, identity, address, removal notice or flag. Its triple becomes unoccupied and may be written again. An exact reference to it held outside the store finds nothing, as for a triple that never existed (9.2.1). Because the entry had no downstream impact (8.5.2), reads computed from the record change only as if the entry had never been written.
+**8.5.5 After removal.** Nothing of the removed entry is retained: no values, identity, address, removal notice or flag. Its quad becomes unoccupied and may be written again. An exact reference to it held outside the store finds nothing, as for a quad that never existed (9.2.1). Because the entry had no downstream impact (8.5.2), reads computed from the record change only as if the entry had never been written.
 
 **8.5.6** Removing one Assertion does not remove its subject, context or source Item. Removing an Item requires that no Assertion, Connection or reference involves it; otherwise the plan is refused.
 
@@ -998,7 +1004,7 @@ Begin and end acts reference the records that began and ended their periods (7.6
 
 ### 8.6 Connection lifecycle
 
-**8.6.1 Create.** Creating a Connection sets `connected_at` to the occurrence time supplied with the operation. Creating a pair that already has a Connection is a no-op (2.2.1). A misrecorded `connected_at` is corrected under 8.3.9.
+**8.6.1 Create.** A native creation uses the attributed `connect` act (§13.3). The pair retains one identity across lines. Preserve an earlier legacy creation as initial base state. Establishing a previously absent edge on another line still requires a separate act, including when base captures a proposed connection. For the legacy base operation, the following applies. Creating a Connection sets `connected_at` to the occurrence time supplied with the operation. Creating a pair that already has a Connection is a no-op (2.2.1). A misrecorded `connected_at` is corrected under 8.3.9.
 
 **8.6.2 Disconnect.** Disconnecting an active Connection sets `disconnected: true`, `disconnected_at`, and optionally `disconnect_reason`. The Connection leaves active adjacency and remains readable. Disconnection MUST also be recorded as an act Assertion with `@action: "disconnect"`, a connection reference in `@targets`, and the optional free-text reason as `reason`; the materialized `disconnect_reason` is derived from it.
 
@@ -1039,7 +1045,7 @@ Every cycle of disconnection and reconnection is therefore reconstructable from 
 
 ### 9.2 Submitted values
 
-**9.2.1 Exact.** Given an exact reference, return the record as recorded, every correction that targets it in the corrected account (8.3.3), the withdrawals that target it, and the records that reference it (dependents under 8.5.2). The read identifies the applicable correction (8.3.4) or, where corrections are tied, that it is ambiguous. A reference to a triple that is not recorded, because it was never written or because it was permanently removed, returns `not_found`; the model does not distinguish the two (8.5.5).
+**9.2.1 Exact.** Given an exact reference, return the record as recorded, every correction that targets it in the corrected account (8.3.3), the withdrawals that target it, and the records that reference it (dependents under 8.5.2). The read identifies the applicable correction (8.3.4) or, where corrections are tied, that it is ambiguous. A reference to a quad that is not recorded, because it was never written or because it was permanently removed, returns `not_found`; the model does not distinguish the two (8.5.5).
 
 **9.2.2 Source position.** Given a subject, a source and a frame, return the source's effective position: each property with its classification (5.6.1), value and origin Assertion, in the corrected account (8.3.3) and after withdrawals (6.7.4). Only Assertions at `event` and `milestone` contexts whose occurrence time is at or before the cutoff contribute. Assertions at `expectation` contexts, Assertions carrying `@action`, and reserved members (2.4.7) never contribute values. A statement with no occurrence time (4.2.4) cannot be placed against the cutoff or against the source's other statements. Each property it carries reads as a limitation, in place of its classification, naming that statement (9.6.1). The source's other properties are classified as usual.
 
@@ -1112,7 +1118,7 @@ Change stories have no disagreement dimension. Any dimension reads `ambiguous` w
 
 The read also returns, for the entries it lists as open, counts by kind. As in 9.5.3, a conflict-story family is counted once, a story that reads `continued_in` is not listed, and the family's other open stories are returned in a separate list of superseded stories. Expectation properties that read `not_yet_due` are returned in a separate list of upcoming work (9.3.2). Entries whose list depends on an ambiguous standing, and entries whose result is a limitation, are returned in separate lists, as in 9.3.2 and 9.5.3. Superseded, upcoming, ambiguous and limitation entries are not counted. The read includes ignored entries unless an attention filter is requested (9.5.5). In the record perspective it uses the recorded transitions (7.6.14). A frame that names no interpretation reads every unit under its own interpretation, so it never lists as outstanding a property that is fulfilled under its own (7.6.13). In a participant perspective, and for an expectation read under an interpretation other than its own (7.6.14), it computes them, and each entry identifies the interpretation that produced it.
 
-**9.5.8 Transition check.** Given a scope, compare, for every unit of work in scope, its applicable recorded baseline transitions (7.6.10) with the transitions derived from the record by §6 and §7, in the record perspective and under the unit's own interpretation. The check is an audit and records nothing. Transitions are compared whatever their times; the frame's cutoff determines only the scope's members (2.1.5).
+**9.5.8 Transition check.** Given a scope, compare, for every unit of work in scope, its applicable recorded baseline transitions (7.6.10) with the transitions derived from the record by §§6, 7 and 13.6 at each applicable work address, in the record perspective and under the unit's own interpretation. The check is an audit and records nothing. Transitions are compared whatever their times; the frame's cutoff determines only the scope's members (2.1.5).
 
 - A unit's begin acts whose applicable content is not `null` are matched, in the order of their beginnings, with its derived periods in order. An ambiguous beginning is placed by the earliest of its definite candidates. The baseline end act of each matched begin act is matched with its period's derived ending. A story with no period has its derived ending matched with the baseline end act of a begin act whose content is `null` (7.6.12).
 - A difference is one of: a derived transition that no act matches (`missing`), including the beginning of a recorded unit that has no begin act; a recorded act whose applicable content is not `null` and that no derived transition matches (`extra`), including a second baseline end act of one begin act; or a matched act whose applicable content differs from the derived content in its time, `since`, cause, record, timeliness, interpretation, tie, ambiguity or limitation (`different`). Two ambiguous contents are equal when they have the same candidates, in any order, and the same records.
@@ -1150,9 +1156,9 @@ The read also returns, for the entries it lists as open, counts by kind. As in 9
 
 A conforming implementation upholds all of the following.
 
-- **I-1 Three primitives.** Every record is an Item, a Connection or an Assertion. A new concept is a new kind of Item, never a new table, column or coordinate.
-- **I-2 Triple uniqueness.** (`item`, `context`, `source`) is unique, enforced by the store.
-- **I-3 Whole identity.** The triple is an Assertion's only identity. There is no version coordinate and no shadow key.
+- **I-1 Three primitives.** Every record is an Item, a Connection or an Assertion. Application concepts use these primitives. An application cannot extend the identity specified in §2.3.2.
+- **I-2 Quad uniqueness.** (`item`, `context`, `source`, `option`) is unique, enforced by the store.
+- **I-3 Whole identity.** The quad is an Assertion's only identity. There is no version coordinate and no shadow key.
 - **I-4 Untyped Connections.** One Connection per ordered pair, enforced by the store; no relationship type; roles live in Assertions; properties hold lifecycle only.
 - **I-5 Recording time is never authority.** No read orders, selects or ranks evidence by `recorded_at` or by arrival. Occurrence and publication instants are the chronology.
 - **I-6 Semantic separation.** Expectation contexts, act content and reserved members never surface as submitted values; submitted values never read as expected or decided.
@@ -1164,15 +1170,15 @@ A conforming implementation upholds all of the following.
 - **I-12 No automatic authority.** No read ranks sources, elects a winner, supersedes an expectation by recency, or infers authority from adjacency, title or role.
 - **I-13 Per-property carry-forward.** Values carry forward per named property with retained origin; omission never retracts; a supplied structured value replaces as a whole.
 - **I-14 Empty and absent are distinct.** `null` is a value; `""` normalizes to `null`; nothing else is empty by implication; absence and withdrawal are classifications, never serialized as values.
-- **I-15 Explicit frames.** Every evaluating read declares and returns its scope, cutoff, perspective and interpretation; ambiguity and limitation are results, not silent choices.
+- **I-15 Explicit frames.** Every evaluating read declares and returns its scope, cutoff, design, perspective and interpretation. Ambiguity and limitation are results, not silent choices.
 - **I-16 Corrections are not events.** A correction applies at every cutoff; a withdrawal takes effect from its own effective time.
-- **I-17 Recorded transitions equal the record.** In the record perspective, whenever a read is answered, the applicable recorded baseline transitions of every unit of work equal those derived from the record by §6 and §7 (7.6). This holds wherever the implementation has the interpretation the unit is evaluated under; otherwise the unit's transitions are read as recorded (7.6.14). Transitions under an ending policy are attributed acts; their correctness under the policy is the application's (7.7.5).
+- **I-17 Recorded transitions equal the record.** In the record perspective, whenever a read is answered, the applicable recorded baseline transitions of every unit of work equal those derived from the record by §§6, 7 and 13.6 at each applicable work address (7.6). This holds wherever the implementation has the interpretation the unit is evaluated under; otherwise the unit's transitions are read as recorded (7.6.14). Transitions under an ending policy are attributed acts; their correctness under the policy is the application's (7.7.5).
 
 ### 10.2 Validation on write
 
 An implementation MUST reject, with an explicit failure naming the cause, any write that:
 
-- **10.2.1** repeats an existing triple with different content (8.1.3), or an existing Item `id` with a different `kind`, `label` or `definition` (8.1.5);
+- **10.2.1** repeats an existing quad with different content (8.1.3), or an existing Item `id` with a different `kind`, `label` or `definition` (8.1.5);
 - **10.2.2** carries a reference to an Item, Assertion or Connection that does not resolve, including an Assertion coordinate (2.3.2); a `@targets`, `@basis`, `@establishes` or `@reaffirms` member that is not a list of references; or an `@after`, `@relates_to`, `@successor`, `@representative` or `@issuance` member that is not a single reference. Artifact references are not resolved by the store;
 - **10.2.3** creates a context Item without a valid `@context` role and the members that role requires; a milestone that names no schedule, or whose ordinal duplicates another milestone of the same schedule; or an expectation context without a valid `timing`; or writes an Assertion whose context is a `phase` or an Item whose definition has no `@context`;
 - **10.2.4** carries an instant that is not in the form of 4.2.1, a number outside 5.1.2, an object with duplicate keys, a defined reserved member where 2.4.4 does not allow it or with the wrong shape, a change-story detection whose `@transitions` entries name different `new` Assertions (7.2.3), or a normalization that carries no `@interpretation` (7.3.8). Undefined `@` members and undefined `@action` strings are extensions and are accepted (10.4);
@@ -1180,7 +1186,7 @@ An implementation MUST reject, with an explicit failure naming the cause, any wr
 - **10.2.6** carries a withdrawal, review, reconciliation or ignore with an empty target list; a normalization whose `@targets` is not exactly one Item reference (7.3.8); a withdrawal that targets a record that 6.7.9 says is never withdrawn; or a `change_required` review of a change story without `@establishes` or `@reaffirms` (7.2.7);
 - **10.2.7** carries an `@effective` earlier than the act's occurrence time, or on an act that 8.4.1 does not allow it on;
 - **10.2.8** reconnects a pair that is not disconnected, or disconnects one that is not active, in the derived state at the act's occurrence time (8.6.6);
-- **10.2.9** carries any of the following (7.3.8, 7.6, 7.7):
+- **10.2.9** carries any of the following, applying the additional work units, periods, targets and causes of §13.6 wherever §§7.6.4–7.6.6 are used below (7.3.8, 7.6, 7.7, 13.6).
   - a normalization whose `@interpretation` names an interpretation that the implementation does not have (7.3.8), or a `replace` correction whose `@corrected` values are such a normalization (8.3.1). An identical write of one already recorded is a replay (8.1.2);
   - a begin or end act that does not have exactly one target of the kind 7.6.4 or 7.6.5 requires, or whose `@period` does not have a form that 7.6.6 allows for it, each definite content carrying the members 7.6.4 or 7.6.5 requires and, for a begin act or a baseline end act, a cause that 7.6.4 or 7.6.5 allows for its unit;
   - an explicit baseline begin or end act (an end act whose `policy` is `null`), or a `revise` of one, whose content differs from the derivation (I-17) where the unit's interpretation is available (7.6.14), or whose transition another act already gives as its applicable content. An identical write of a generated act is a replay (8.1.2);
@@ -1210,7 +1216,7 @@ A read or write that cannot be evaluated as asked returns a `limitation` (9.6) r
 
 **10.5.1** There is one baseline. A conforming implementation provides, for records in its store: the primitives and identity rules of §2; source attribution and eligibility evaluation of §3; contexts, instants, milestones, distribution and frames of §4; the value space, carry-forward, emptiness, structured replacement and comparison of §5; expectations, support, qualification, fulfillment and withdrawal of §6; stories, review, related stories, reconciliation, normalization, recorded beginnings and endings, and ending policies of §7; the write, correction, removal and Connection operations of §8; every read of §9; the invariants and validation of §10.
 
-**10.5.2** Required operations: create Item, insert, identical replay, correct, withdraw, establish, reaffirm, review, detect, reconcile (`revise` and `adopt_policy` included), normalize (`reinterpret`), ignore, begin and end (recorded by maintenance for the baseline, 7.6.9, and written for an ending policy, 7.7.5), plan removal, confirm removal, create Connection, disconnect, reconnect; and the reads of 9.2 through 9.9, what remains (9.5.7) and the transition check (9.5.8) included.
+**10.5.2** Required operations: create Item, insert, identical replay, correct, withdraw, establish, reaffirm, review, detect, reconcile (`revise` and `adopt_policy` included), normalize (`reinterpret`), ignore, begin and end (recorded by maintenance for the baseline, 7.6.9, and written for an ending policy, 7.7.5), plan removal, confirm removal, create Connection, disconnect, reconnect; the option controls and reads of §13, and the reads of 9.2 through 9.9, what remains (9.5.7) and the transition check (9.5.8) included.
 
 **10.5.3** A conformance claim names this version. An implementation that provides a subset states which rules it does not implement; it does not claim conformance for the subset. Declared extensions (10.4) are listed with the claim and never redefine a baseline rule.
 
@@ -1220,9 +1226,9 @@ A read or write that cannot be evaluated as asked returns a `limitation` (9.6) r
 
 ## 11. Version, stability, and declared limitations
 
-**11.1 Version.** This is Attedra 0.1.0, a preliminary release. Breaking changes may occur in any later version. No compatibility guarantee is made for records, reads or conformance claims across versions.
+**11.1 Version.** This is Attedra 0.2.0. The 0.1.0 adapter and its limitations are defined in §13.1. Conformance claims are version-specific.
 
-**11.2 Deferred capabilities.** The following are not part of this release and are planned for the first revision after it:
+**11.2 Deferred capabilities.** The following remain outside this edition. Their scheduling is open.
 
 - *Shared obligations.* A single expectation record obligating several named sources at once. This release represents the requirement as one expectation per obligated source (6.1.4). A compact syntax for grouped references is deferred with it.
 - *Identity continuity.* Deciding when a thing that is replaced, transformed or reassembled is still the same Item. This release keeps a known thing's `id` through renaming and renumbering (2.1.4) and does not adjudicate replacement.
@@ -1249,7 +1255,7 @@ A read or write that cannot be evaluated as asked returns a `limitation` (9.6) r
 
 Each example states its inputs and its required outcome. The conformance suite contains an executable form of every example, keyed to the rules it exercises.
 
-**12.1 Identity (2.3, 4.5).** Two doors receive the same mark `"101"` from two sources; they remain two Items. A door is renumbered from `"101"` to `"201"` by the architect while the consultant still writes `"101"`: one Item, two dated label assertions, one conflict on the `mark` property. A second write to an occupied triple with the same content succeeds with no effect; with different content it fails `occupied`. Two events at `2026-05-13T09:45:00-07:00` keep distinct contexts.
+**12.1 Identity (2.3, 4.5).** Two doors receive the same mark `"101"` from two sources; they remain two Items. A door is renumbered from `"101"` to `"201"` by the architect while the consultant still writes `"101"`: one Item, two dated label assertions, one conflict on the `mark` property. A second write to an occupied quad with the same content succeeds with no effect; with different content it fails `occupied`. Two events at `2026-05-13T09:45:00-07:00` keep distinct contexts.
 
 **12.2 Sparse carry-forward (5.2).** A-601 at DD asserts `{ finish: "paint", hardware: "HW-1" }`; at CD it asserts `{ finish: "stain" }`. The CD position is `finish: "stain"` (origin CD) and `hardware: "HW-1"` (origin DD). A door missing from the CD sheet keeps its DD values. A property never submitted reads `never_asserted`. The `@producer` and `@distribution` of A-601's self-description never appear in A-601's position for any subject (2.4.7).
 
@@ -1292,7 +1298,7 @@ Each example states its inputs and its required outcome. The conformance suite c
 
 **12.14 Recorded basis (7.5).** A Wednesday review that cited Monday's evidence keeps that basis after Friday's backfill reveals a Tuesday agreement. The event-time account shows the first story ended Tuesday; the review is not reassigned, and the participants are not assumed to have had the Tuesday evidence on Wednesday. The client's fire-rating instruction is reconstructable from the minutes, through the artifact reference and `@party`, without a record of who typed it.
 
-**12.15 Error operations (8.1, 8.3, 8.5).** An identical re-import is a no-op. A genuine revision is a new Assertion at the revised issuance. An import that dropped `height` is corrected with `replace`: corrected reads show the height at every cutoff, including frames earlier than the correction; the exact read shows the original with the correction; a review that cited the original keeps its basis. An instruction meant for A-602 but recorded against A-601 is corrected `relocated`: the A-601 original contributes nothing at any cutoff, and A-602's standing is a limitation, naming the correction and D1, until D1 is corrected to target the A-602 expectation. A duplicate entry that nothing references is removed on direction after a plan with an empty dependent list; nothing of it remains, and its triple may be written again. A wrong-value entry that nothing depends on is removed on direction, and the true value is written at the same triple. The same entry with one review reference, or that is the fulfilling evidence of an expectation, is refused and corrected instead. So are the sole support of a fulfilled expectation, the publication of a milestone that Assertions are at, and the withdrawal that ended a recorded story. A confirm after an intervening change is rejected; a failed removal leaves the record intact.
+**12.15 Error operations (8.1, 8.3, 8.5).** An identical re-import is a no-op. A genuine revision is a new Assertion at the revised issuance. An import that dropped `height` is corrected with `replace`: corrected reads show the height at every cutoff, including frames earlier than the correction; the exact read shows the original with the correction; a review that cited the original keeps its basis. An instruction meant for A-602 but recorded against A-601 is corrected `relocated`: the A-601 original contributes nothing at any cutoff, and A-602's standing is a limitation, naming the correction and D1, until D1 is corrected to target the A-602 expectation. A duplicate entry that nothing references is removed on direction after a plan with an empty dependent list; nothing of it remains, and its quad may be written again. A wrong-value entry that nothing depends on is removed on direction, and the true value is written at the same quad. The same entry with one review reference, or that is the fulfilling evidence of an expectation, is refused and corrected instead. So are the sole support of a fulfilled expectation, the publication of a milestone that Assertions are at, and the withdrawal that ended a recorded story. A confirm after an intervening change is rejected; a failed removal leaves the record intact.
 
 **12.16 Structural history (8.6, 8.7).** Door 101 connected to Room 12 Monday, disconnected Tuesday, reconnected Thursday: one Connection, `connected_at` Monday, `disconnected_at` Tuesday, `reconnected_at` Thursday, a disconnect act and a reconnect act, and a historical read showing the three states. A second cycle (disconnected Saturday, reconnected the following Monday) leaves the properties holding the Saturday and Monday times, while a Wednesday read still reports inactive from the acts. A disconnect act later corrected as `erroneous` leaves the Connection active throughout, and its properties are recomputed. Thursday's reconnect then has no effect and sets no timestamp. A "demolished" status asserted by one source withdraws nothing. A door absent from a later issuance keeps its earlier values. A project scope includes Door 101 through Project → Door Schedule → Door 101. A door whose Connection from the scope chain is disconnected leaves later scoped counts and still appears at earlier frames, and none of its expectations ends. Two scopes with unrelated Items never compare across each other.
 
@@ -1343,3 +1349,7 @@ LICENSE, NOTICE
 - Had that story been approved on Tuesday evening, the Wednesday normalization would have left it ended by the approval. Withdrawing the approval on Thursday reopens nothing, because its revision changes nothing then: the story reads `unreviewed` from Thursday, its ending is the approval up to Thursday and the Wednesday normalization from Thursday, and it has a period of no length on Thursday (7.6.2). The Friday normalization then records the related change story as above.
 - A read whose frame requests literal comparison computes every comparison literally at every instant. At a Thursday cutoff it reports Door 103's sides as a conflict and Door 102's property as outstanding, and it changes no standing and no recorded act (4.6.1).
 - A normalization naming an interpretation that the implementation does not have is rejected (10.2.9).
+
+## 13. Design options
+
+[Continue to the normative design option rules and acceptance cases.](Design_Options.md)

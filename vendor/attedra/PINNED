@@ -1,3 +1,12 @@
-Vendored from ND-AAD/Attedra at commit 74b3fea (Attedra 0.1.0, preliminary): the specification, the
-reference engine and its schema. Unmodified. Tend's deviations from the specification are listed in
-SPEC.md section 2, as the Apache 2.0 license requires for changed use.
+Attedra reference 0.3.2.dev1 • 14 December 2026
+Specification 0.2.0 • base Session wire 0.1.0 • native checkpoint version 5
+
+Source: ND-AAD/Attedra at 275f3dabb752a3d5c4e46572e1c0e3334b59dccc
+plus the local guided-query changes in agent.py, agent_query.py, chains.py
+and guided.py. The commit alone does not identify this development snapshot.
+SHA256SUMS pins the unmodified specification, §13, changelog, package
+metadata, notices, reference modules and SQL files. Run from vendor/attedra
+
+    shasum -a 256 -c SHA256SUMS
+
+See ../../SPEC.md for Tend's mapping, authority and upgrade boundaries.

@@ -28,7 +28,7 @@ from .instants import Instant
 from .model import (DEFINED_VALUE_MEMBERS, SUPPORT_ACTIONS, Item, Rec, Triple, act_targets, has_effective,
                     record_kind, ref_list)
 from .store import RecordSet
-from .values import (compact, is_assertion_ref, is_item_ref, normalize,
+from .values import (compact, is_assertion_ref, is_item_ref, literal_equal, normalize,
                      ref_triple)
 
 # Reasons a record has no usable occurrence time (9.6).
@@ -98,12 +98,15 @@ def _carries_extension_member(value) -> bool:
 class Account:
     """The corrected account of a record set (8.3.3), with chronology (4.2.4)."""
 
-    def __init__(self, rs: RecordSet, apply_corrections: bool = True, max_rounds: int = 12) -> None:
+    def __init__(self, rs: RecordSet, apply_corrections: bool = True, max_rounds: int | None = None, *,
+                 resolutions: dict[tuple, Triple] | None = None) -> None:
         self.rs = rs
         self.apply_corrections = apply_corrections
+        self._resolutions = resolutions or {}
+        self._statement_versions: dict[Triple, tuple[dict, ...]] = {}
         self.items: dict[str, Item] = dict(rs.items)
         self.records: dict[Triple, Rec] = {}
-        self.absent: dict[Triple, tuple[str, Triple]] = {}  # triple -> (outcome, correction)
+        self.absent: dict[Triple, tuple[str, Triple | None]] = {}  # triple -> (outcome, unique correction if any)
         self.relocated: dict[Triple, tuple[Triple, Triple]] = {}  # original -> (correction, replacement)
         self.applicable: dict[tuple, Triple] = {}  # target key -> applicable correction
         self.ambiguous_corrections: dict[tuple, list[Triple]] = {}
@@ -123,16 +126,22 @@ class Account:
         in the account being built."""
         self.items = items
         self._ctx_time_cache = {}
+        self._ordered_records = {}
         pubs: dict[str, list[Rec]] = defaultdict(list)
         for t in present:
             v = values[t]
+            if "@after" in v:
+                self._ordered_records[t] = self._pseudo(t, v)
             if _is_publication(v, t) and "@action" not in v:
                 pubs[t[0]].append(Rec(t, v, v))
         self.publications = pubs
 
-    def _build(self, max_rounds: int) -> None:
+    def _build(self, max_rounds: int | None) -> None:
         raw = {t: a.values for t, a in self.rs.assertions.items()}
         values, present, items, connected = raw, set(raw), dict(self.rs.items), {}
+        if max_rounds is None:
+            # Each round propagates one level of an acyclic correction chain.
+            max_rounds = max(12, 1 + sum(v.get("@action") == "correct" for v in raw.values()))
         previous = None
         for n in range(max_rounds if self.apply_corrections else 0):
             self._set_round_state(values, present, items)
@@ -142,8 +151,11 @@ class Account:
             self.corrections_of, self.absent, self.relocated = corr_of, absent, reloc
             if n == 0 and not corr_of:
                 break  # no correction among the records: the recorded account is the corrected one
-            state = (tuple(sorted(applicable.items())), tuple(sorted(corr_of)),
-                     tuple(sorted((k, v.kind, v.label, repr(v.definition)) for k, v in items.items())))
+            # A correction of a correction can change the payload of an unchanged winner
+            # (or of a tied candidate). Propagate that change before declaring convergence.
+            state = (applicable, ambiguous, absent, connected,
+                     {t: repr(values[t]) for ts in corr_of.values() for t in ts if t in present},
+                     {k: (v.kind, v.label, repr(v.definition)) for k, v in items.items()})
             if state == previous:
                 break
             previous = state
@@ -180,9 +192,10 @@ class Account:
             winners = self.latest_of([self._pseudo(c, values[c]) for c in cands])
             if len(winners) == 1:
                 applicable[key] = winners[0].triple
+            elif key in self._resolutions and any(w.triple == self._resolutions[key] for w in winners):
+                applicable[key] = self._resolutions[key]
             else:
                 ambiguous[key] = sorted(w.triple for w in winners)
-                applicable[key] = sorted(w.triple for w in winners)[-1]
         new_values = dict(raw_values)
         new_present = set(raw_values)
         absent, reloc = {}, {}
@@ -215,6 +228,27 @@ class Account:
                 corr = cv.get("@corrected")
                 if outcome == "replace" and isinstance(corr, dict) and isinstance(corr.get("connected_at"), str):
                     new_conn[key[1]] = corr["connected_at"]
+        # 8.3.4: none of the tied corrections is applicable. Keep a statement in the
+        # index if it can contribute and expose only the content common to every version.
+        # An erroneous or relocated original contributes no properties in that version.
+        self._statement_versions = {}
+        for (kind, t), ties in ambiguous.items():
+            if kind != "A" or t not in raw_values or not ties:
+                continue
+            ctx = new_items.get(t[1])
+            outcomes = {values[c].get("@outcome") for c in ties}
+            if outcomes <= {"erroneous", "relocated"}:
+                new_present.discard(t)
+                absent[t] = (outcomes.pop() if len(outcomes) == 1 else "excluded", None)
+                continue
+            if record_kind(raw_values[t], ctx.role if ctx else None) != "statement":
+                continue
+            versions = tuple(normalize(values[c]["@corrected"])
+                             if values[c].get("@outcome") == "replace" and isinstance(values[c].get("@corrected"), dict)
+                             else {} for c in ties)
+            self._statement_versions[t] = versions
+            new_values[t] = {k: v for k, v in versions[0].items()
+                             if all(k in other and literal_equal(v, other[k]) for other in versions[1:])}
         return new_values, new_present, new_items, new_conn, applicable, ambiguous, dict(corr_of), absent, reloc
 
     def _pseudo(self, t: Triple, v: dict) -> Rec:
@@ -378,6 +412,10 @@ class Account:
     def statements_about(self, item_id: str, source: str | None = None) -> list[Rec]:
         return [r for r in self.by_item.get(item_id, []) if r.kind == "statement" and (source is None or r.source == source)]
 
+    def statement_versions(self, rec: Rec) -> tuple[dict, ...]:
+        """All possible contents, including an empty contribution if the record may be absent."""
+        return self._statement_versions.get(rec.triple, (rec.values,))
+
     def expectations_about(self, item_id: str) -> list[Rec]:
         return [r for r in self.by_item.get(item_id, []) if r.kind == "expectation"]
 
@@ -402,22 +440,48 @@ class Account:
         a = r.values.get("@after")
         return ref_triple(a) if is_assertion_ref(a) else None
 
+    def _follows(self, later: Rec, earlier: Rec) -> bool:
+        """Follow the current round's evidence through intervening sparse records."""
+        seen = {later.triple}
+        while (target := self._after_ref(later)) is not None and target not in seen:
+            prior = earlier if target == earlier.triple else self._ordered_records.get(target)
+            if prior is None:
+                break
+            t, u = self._time_for_order(later), self._time_for_order(prior)
+            if t is not None and u is not None and T.before(t, u) is True:
+                self._report_reversal(later, prior)
+                break
+            if target == earlier.triple:
+                return True
+            seen.add(target)
+            later = prior
+        return False
+
+    def _report_reversal(self, r: Rec, prior: Rec) -> None:
+        d = {"discrepancy": "after_disagrees_with_time", "record": compact(r.triple),
+             "after": compact(prior.triple)}
+        if d not in self.discrepancies:
+            self.discrepancies.append(d)
+
     def precedes(self, a: Rec, b: Rec) -> bool | None:
         """True when ``a`` is ordered before ``b``, False when after, None when the order
         is unspecified. Explicit sequence evidence (``@after``, ordinals of one schedule's
         milestones) orders records whose instants are equal or unordered (4.5.2)."""
-        if self._after_ref(b) == a.triple:
-            return True
-        if self._after_ref(a) == b.triple:
-            return False
         ta, tb = self._time_for_order(a), self._time_for_order(b)
         if ta is not None and tb is not None:
             if T.before(ta, tb) is True:
+                if self._after_ref(a) == b.triple:
+                    self._report_reversal(a, b)
                 self._check_ordinals(a, b, True)
                 return True
             if T.before(tb, ta) is True:
+                if self._after_ref(b) == a.triple:
+                    self._report_reversal(b, a)
                 self._check_ordinals(a, b, False)
                 return False
+        forward, reverse = self._follows(b, a), self._follows(a, b)
+        if forward or reverse:
+            return None if forward and reverse else forward
         oa, ob = self._same_schedule_ordinals(a, b)
         if oa is not None:
             if oa < ob:

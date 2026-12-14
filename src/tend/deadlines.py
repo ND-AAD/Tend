@@ -3,7 +3,7 @@ the message's own offset and checks it against the words the sender used."""
 from __future__ import annotations
 
 import re
-from datetime import date, timedelta
+from datetime import timedelta
 
 from . import instants
 
@@ -20,14 +20,19 @@ class DeadlineRefused(ValueError):
 
 def resolve(text: str, value: str, sent_at: str) -> str:
     """Return the deadline instant, or raise DeadlineRefused with the failed check."""
+    if not isinstance(text, str) or not text.strip() or not isinstance(value, str):
+        raise DeadlineRefused("missing deadline words or value")
     t = text.lower()
-    off = instants.offset_of(sent_at)
     sent = instants.local_date(sent_at)
-    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}))?", value)
-    if not m:
+    # A date has stricter offset limits than a timestamp. Check the final written form.
+    try:
+        deadline = instants.interval(value + instants.offset_of(sent_at))
+    except ValueError as e:
+        raise DeadlineRefused(str(e)) from e
+    if deadline.precision not in ("date", "minute"):
         raise DeadlineRefused(f"value {value!r} is not YYYY-MM-DD or YYYY-MM-DDTHH:MM")
-    d = date.fromisoformat(m.group(1))
-    has_time = m.group(2) is not None
+    d = instants.local_date(deadline.text)
+    has_time = deadline.precision == "minute"
     if has_time and not _TIME_WORDS.search(t):
         raise DeadlineRefused("a time of day was added that the text does not state")
     if _EOD.search(t) and has_time:
@@ -51,4 +56,4 @@ def resolve(text: str, value: str, sent_at: str) -> str:
         raise DeadlineRefused("text names a different m/d")
     if d < sent:
         raise DeadlineRefused("deadline before the message was sent")
-    return f"{m.group(1)}T{m.group(2)}{off}" if has_time else f"{m.group(1)}{off}"
+    return deadline.text

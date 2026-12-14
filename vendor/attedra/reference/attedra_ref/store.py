@@ -48,8 +48,9 @@ import json
 from dataclasses import dataclass, field
 from typing import Iterable
 
-from .model import DECLARED_REFERENCE_EXTENSION, Item, Triple, act_targets, ref_list
-from .values import from_json_text, iter_refs, ref_item_ids, to_json_text
+from .model import (DECLARED_REFERENCE_EXTENSION, OPAQUE_REFERENCE_EXTENSION, Item, Triple,
+                    act_targets, ref_list)
+from .values import compact, from_json_text, iter_refs, ref_item_ids, to_json_text
 
 # Reserved members whose references create dependencies that reads must follow (2.4.5).
 _LIST_REF_KEYS = ("@targets", "@basis", "@establishes", "@reaffirms")
@@ -436,13 +437,18 @@ class Store:
                   '(@."@ref" == "assertion" && (@.item == $x || @.context == $x || @.source == $x)) || '
                   '(@."@ref" == "connection" && (@.from == $x || @.to == $x)))')
 
-    def referencing_assertion(self, triple: Triple) -> list[RawAssertion]:
-        """Every Assertion whose values reference this Assertion exactly, at any depth (2.4.5)."""
-        vars_ = json.dumps({"i": triple[0], "c": triple[1], "s": triple[2]})
-        return [self._assertion(r) for r in self._q(
-            f'SELECT {self._A_COLS} FROM assertions WHERE identifier_entries("values") @> %s::text[] '
-            'AND jsonb_path_exists("values", %s::jsonpath, %s::jsonb)',
-            ([f"item:{triple[0]}", f"context:{triple[1]}", f"source:{triple[2]}"], self._REFS_ASSERTION, vars_))]
+    def assertion_dependents(self, triple: Triple) -> set[str]:
+        """Exact inbound references from both record types (§2.4.5), including selectors."""
+        params = ([f"item:{triple[0]}", f"context:{triple[1]}", f"source:{triple[2]}"],
+                  self._REFS_ASSERTION, json.dumps({"i": triple[0], "c": triple[1], "s": triple[2]}))
+        assertions = self._q(
+            'SELECT item_id, context_id, source_id FROM assertions '
+            'WHERE identifier_entries("values") @> %s::text[] '
+            'AND jsonb_path_exists("values", %s::jsonpath, %s::jsonb)', params)
+        definitions = self._q(
+            "SELECT id FROM items WHERE identifier_entries(definition) @> %s::text[] "
+            "AND jsonb_path_exists(definition, %s::jsonpath, %s::jsonb)", params)
+        return {compact(t) for t in assertions if t != triple} | {row[0] for row in definitions}
 
     def referencing_item(self, item_id: str) -> tuple[list[RawAssertion], list[Item]]:
         """Every Assertion and Item definition that references the Item in any form (2.4.5)."""
@@ -463,20 +469,18 @@ class Store:
             f"SELECT {self._A_COLS} FROM assertions WHERE item_id = %s OR context_id = %s OR source_id = %s",
             (item_id, item_id, item_id))]
 
-    # 10.4.4: the condition that a document carries the declared non-standard-reference
-    # extension member in an object at any depth (``model.carries_member``). The member is a
-    # constant of the library, so the condition is part of the SQL text. It is the predicate
-    # of the two partial indexes in reference/schema.sql, which hold only the records that
-    # carry the member, so the check below reads none of the others.
-    _CARRIES_DECLARED_EXTENSION = f"""'$.** ? (exists (@."{DECLARED_REFERENCE_EXTENSION}"))'"""
-
-    def declared_extension_in_store(self) -> bool:
-        """Whether any Assertion's values or Item's definition in the store carries the
-        declared extension (10.4.4, 10.3)."""
-        cond = self._CARRIES_DECLARED_EXTENSION
-        rows = self._q(f'SELECT EXISTS (SELECT 1 FROM assertions WHERE "values" @? {cond}) '
-                       f'OR EXISTS (SELECT 1 FROM items WHERE definition @? {cond})')
-        return bool(rows[0][0])
+    def blocking_extension(self, *, item: bool) -> str | None:
+        """Opaque evidence can hide any dependency. Fixture lists can hide only Item ids."""
+        extensions = (OPAQUE_REFERENCE_EXTENSION, DECLARED_REFERENCE_EXTENSION) if item else (
+            OPAQUE_REFERENCE_EXTENSION,)
+        for member in extensions:
+            # Fixed model constants only. Match the predicates of the partial indexes.
+            cond = f"""'$.** ? (exists (@."{member}"))'"""
+            rows = self._q(f'SELECT EXISTS (SELECT 1 FROM assertions WHERE "values" @? {cond}) '
+                           f'OR EXISTS (SELECT 1 FROM items WHERE definition @? {cond})')
+            if rows[0][0]:
+                return member
+        return None
 
     # -- writes -------------------------------------------------------------------------
 

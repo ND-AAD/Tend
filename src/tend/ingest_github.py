@@ -2,18 +2,12 @@
 name, as delivered to a webhook or replayed from the events API. No model is involved."""
 from __future__ import annotations
 
-from datetime import datetime
-
 from . import ids, instants
 from .config import Config
 from .ledger import Claim, Ledger
 from .projector import holding
 
 EXTRACTOR = "github-v1"
-
-
-def _instant(ts: str) -> str:
-    return instants.from_datetime(datetime.fromisoformat(ts.replace("Z", "+00:00")))
 
 
 def _person(cfg: Config, login: str) -> str:
@@ -46,7 +40,7 @@ def map_event(event_name: str, payload: dict, cfg: Config, ledger: Ledger) -> tu
     msg = {
         "id": ids.event("gh", eid), "provider": "gh", "provider_id": eid,
         "thread_id": ids.thread("gh", f"{repo.lower()}/{n}"), "stream_id": ids.gh_log(repo),
-        "producer_id": _person(cfg, sender), "recipients": [], "sent_at": _instant(when),
+        "producer_id": _person(cfg, sender), "recipients": [], "sent_at": instants.from_provider(when),
         "artifact": {"@ref": "artifact", "id": url or eid, "edition": when},
     }
     ledger.ensure_item(subject, kind, f"{obj.get('title')} ({repo.split('/')[-1]}#{n})", keys=[subject, url.lower()] if url else [subject])
@@ -69,7 +63,7 @@ def map_event(event_name: str, payload: dict, cfg: Config, ledger: Ledger) -> tu
                 continue
             if any(s.kind == "statement" and s.subject_id == subject and s.property == c.property
                    and s.value == c.value and sm["producer_id"] == owner
-                   and instants.sort_key(sm["sent_at"]) >= instants.sort_key(m["sent_at"]) for s, sm in pairs):
+                   and instants.at_or_after(sm["sent_at"], m["sent_at"]) for s, sm in pairs):
                 continue
             if any(w.kind == "withdrawal" and ledger.successor(w.value["claim"]) == c.id for w, _ in pairs):
                 continue

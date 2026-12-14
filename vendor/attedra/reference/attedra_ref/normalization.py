@@ -412,7 +412,7 @@ class NormIndex:
             cs = self._cs[pair] = self._connection_state(self.acc, pair)
         return cs
 
-    def membership(self, scope: str, x: str) -> list[tuple[Instant | None, bool]]:
+    def membership(self, scope: str, x: str) -> list[tuple[Instant | None, bool | None]]:
         """Whether ``x`` is a member of the scope Item over event time (2.1.5), as segments
         (start, member); the first starts before every instant."""
         key = (scope, x)
@@ -423,7 +423,7 @@ class NormIndex:
         elif scope not in self.ancestors(x):
             out = [(None, False)]
         else:
-            from .view import connection_active_at  # noqa: PLC0415
+            from .view import reach_active  # noqa: PLC0415
             up = self.ancestors(x) | {x}
             into = self._graph()
             # the Connections on paths from the scope Item to x: within x's ancestors, the
@@ -447,31 +447,19 @@ class NormIndex:
                 cs = self._state(pair)
                 if cs.connected_at is not None:
                     points[cs.connected_at.text] = cs.connected_at
-                for t, _kind, _r, eff in cs.events:
-                    if eff:
-                        points[t.text] = t
+                for t, _r in cs.acts:
+                    points[t.text] = t
             out = [(None, False)]
             for t in sorted(points.values(), key=_k):
-                active: dict[str, list[str]] = defaultdict(list)
-                for a, b in edges:
-                    if connection_active_at(self._state((a, b)), t) is True:
-                        active[a].append(b)
-                seen = {scope}
-                stack = [scope]
-                while stack:
-                    n = stack.pop()
-                    for m in active.get(n, ()):
-                        if m not in seen:
-                            seen.add(m)
-                            stack.append(m)
-                member = x in seen
+                reached = reach_active(scope, out_of, lambda pair: self._state(pair).at(t))
+                member = None if x in reached.uncertain else x in reached.members
                 if member != out[-1][1]:
                     out.append((t, member))
         self._members[key] = out
         return out
 
     @staticmethod
-    def _member_at(segs: list, t: Instant) -> bool:
+    def _member_at(segs: list, t: Instant) -> bool | None:
         found = segs[0][1]
         for s, m in segs[1:]:
             if _k(s) <= _k(t):
@@ -522,12 +510,15 @@ class NormIndex:
     def _evaluate(self, t: Instant, scopes, norms, memb) -> InForce:
         acc = self.acc
         states = []
+        certain = False
         for s in scopes:
-            if not norms[s] or not self._member_at(memb[s], t):
+            member = self._member_at(memb[s], t)
+            if not norms[s] or member is False:
                 continue
             eff = [n for n in norms[s] if _k(acc.effective(n)) <= _k(t)]
             if not eff:
                 continue
+            certain |= member is True
             latest = acc.latest_of(eff)
             kinds = {ikey(interp_of(n)) for n in latest}
             if len(kinds) == 1:
@@ -539,6 +530,9 @@ class NormIndex:
                 states.append(InForce(None, (), tuple((i, tuple(ns)) for i, ns in by.values()), tuple(latest)))
         if not states:
             return LITERAL_STATE
+        if not certain:
+            # With no definite normalized scope, literal comparison remains possible.
+            states.append(LITERAL_STATE)
         return merge_states(states)
 
 

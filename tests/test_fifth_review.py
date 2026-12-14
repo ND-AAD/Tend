@@ -73,7 +73,7 @@ def test_Y1_a_rewrite_after_a_failed_append_is_shown(app, monkeypatch):
     assert app.ledger.unprojected() == []
     out = flat(app)
     assert len(app.ledger.revisions("obligation_changed")) == 1
-    assert (f'{CHANGED} / - Deliver: Acme deck v1, asked by ann@acme.com, no longer open; '
+    assert (f'{CHANGED} / - Deliver: Acme deck v2 (was Acme deck v1), asked by ann@acme.com, no longer open; '
             f'I re-read "could you send me the deck by Friday" as about Acme deck v2') in out
 
 
@@ -185,7 +185,8 @@ REVIEW = "Review: Add ledger (attedra#7), asked by gh:alice-dev"
 
 
 def _open_lines(app):
-    return tuple(sorted(l.text for l in app.brief("now").lines if l.section in OPEN))
+    # Evaluate the day after reopening, before the seven-day quiet marker applies.
+    return tuple(sorted(l.text for l in app.brief("2026-11-08Z").lines if l.section in OPEN))
 
 
 def test_Y3_a_late_event_never_deletes_claims_without_payloads(app):

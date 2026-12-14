@@ -1,0 +1,16 @@
+{
+  "entries": [
+    {
+      "at": "2026-11-06T10:00:00Z",
+      "record": {
+        "item": "art",
+        "context": "rev-6",
+        "source": "artist",
+        "option": null,
+        "values": {
+          "version": "v2"
+        }
+      }
+    }
+  ]
+}

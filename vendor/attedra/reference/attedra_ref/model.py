@@ -51,6 +51,8 @@ DEFINITION_MEMBERS = frozenset({"@context", "@eligibility"})
 # a list of Item id strings, a reference form other than 2.4.1-2.4.2. A record carrying it
 # has downstream impact by definition (8.5.2(e)).
 DECLARED_REFERENCE_EXTENSION = "@x-fixture-refs"
+# Adapter projections also retain exact Assertion evidence as opaque text.
+OPAQUE_REFERENCE_EXTENSION = "@x-attedra-0.2.0"
 
 
 def carries_member(value: Any, member: str) -> bool:

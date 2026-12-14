@@ -1,65 +1,71 @@
-"""Instants in Attedra 4.2.1 form: ordering for replay, and construction with an offset."""
+"""Use the pinned Attedra grammar and exact half-open intervals (§4.2.1, §4.2.5)."""
 from __future__ import annotations
 
-import re
 from datetime import date, datetime, timedelta, timezone
+from fractions import Fraction
+from math import floor
 
-_DATE = re.compile(r"^(\d{4}-\d{2}-\d{2})(Z|[+-]\d{2}:\d{2})$")
-_TIME = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:\d{2})$")
+from attedra_ref import instants as engine
 
 
-def _tz(off: str) -> timezone:
-    if off == "Z":
-        return timezone.utc
-    sign = 1 if off[0] == "+" else -1
-    h, m = int(off[1:3]), int(off[4:6])
-    return timezone(sign * timedelta(hours=h, minutes=m))
+def interval(instant: str) -> engine.Instant:
+    result = engine.parse_instant(instant)
+    if result is None:
+        raise ValueError(f"not an Attedra instant: {instant!r}")
+    return result
 
 
 def parse(instant: str) -> tuple[datetime, datetime]:
-    """The interval [start, end) the instant denotes (4.2.1), in UTC."""
-    m = _DATE.match(instant)
-    if m:
-        d = datetime.fromisoformat(m.group(1)).replace(tzinfo=_tz(m.group(2)))
-        return d.astimezone(timezone.utc), (d + timedelta(days=1)).astimezone(timezone.utc)
-    m = _TIME.match(instant)
-    if not m:
-        raise ValueError(f"not an instant: {instant!r}")
-    body = m.group(1)
-    d = datetime.fromisoformat(body).replace(tzinfo=_tz(m.group(2)))
-    step = timedelta(minutes=1) if body.count(":") == 1 else timedelta(seconds=1)
-    return d.astimezone(timezone.utc), (d + step).astimezone(timezone.utc)
+    """UTC datetimes for calendar calculations, limited to Python's microsecond precision."""
+    i = interval(instant)
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (epoch + timedelta(microseconds=floor(i.start * 1_000_000)),
+            epoch + timedelta(microseconds=floor(i.end * 1_000_000)))
 
 
-def sort_key(instant: str) -> tuple[datetime, datetime]:
-    return parse(instant)
+def sort_key(instant: str) -> tuple[Fraction, Fraction]:
+    """Compare the exact intervals. Equivalent offsets tie and replay then orders by id."""
+    i = interval(instant)
+    return i.start, i.end
 
 
 def offset_of(instant: str) -> str:
-    m = _DATE.match(instant) or _TIME.match(instant)
-    if not m:
-        raise ValueError(instant)
-    return m.group(2)
+    interval(instant)
+    return "Z" if instant.endswith("Z") else instant[-6:]
 
 
 def local_date(instant: str) -> date:
-    m = _DATE.match(instant) or _TIME.match(instant)
-    return date.fromisoformat(m.group(1)[:10])
+    interval(instant)
+    return date.fromisoformat(instant[:10])
+
+
+def from_provider(text: str) -> str:
+    """Keep the sender's precision and offset, spelling UTC Z as +00:00 as in old ledgers."""
+    interval(text)
+    return text[:-1] + "+00:00" if text.endswith("Z") else text
 
 
 def from_datetime(dt: datetime) -> str:
-    """Second precision, with the datetime's own offset."""
-    if dt.tzinfo is None:
+    """Second precision for locally generated commands."""
+    if dt.utcoffset() is None:
         raise ValueError("naive datetime")
-    return dt.replace(microsecond=0).isoformat()
+    return interval(dt.isoformat(timespec="seconds")).text
 
 
 def add_hours(instant: str, hours: int) -> str:
-    start, _ = parse(instant)
-    off = _tz(offset_of(instant))
-    return from_datetime((start + timedelta(hours=hours)).astimezone(off))
+    """Shift a fixed-offset time without rounding a fractional second in a hold or pack."""
+    text = from_provider(instant)
+    if interval(text).precision == "date":
+        text = text[:10] + "T00:00:00" + text[10:]
+    hour = datetime.fromisoformat(text[:13]) + timedelta(hours=hours)
+    return hour.isoformat(timespec="hours") + text[13:]
 
 
 def after(a: str, b: str) -> bool:
-    """a is after b (4.2.5): a begins no earlier than b ends."""
-    return parse(a)[0] >= parse(b)[1]
+    """Only a definite 'after' qualifies. Overlapping, ambiguous times do not."""
+    return engine.after(interval(a), interval(b)) is True
+
+
+def at_or_after(a: str, b: str) -> bool:
+    """Definite freshness compares the starts of the intervals, independent of precision."""
+    return engine.at_or_after(interval(a), interval(b)) is True

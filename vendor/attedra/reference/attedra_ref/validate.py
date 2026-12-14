@@ -147,7 +147,7 @@ def validate_context(item_id: str, ctx: Any, r: Resolver, code: str) -> None:
     if not isinstance(ctx, dict):
         fail(code, f"@context of {item_id!r} must be an object (4.1.1)")
     role = ctx.get("role")
-    if role not in CONTEXT_ROLES:
+    if not isinstance(role, str) or role not in CONTEXT_ROLES:
         fail(code, f"{role!r} is not a context role (4.1.1)")
     if role == "event":
         if "at" not in ctx:
@@ -181,7 +181,7 @@ def validate_context(item_id: str, ctx: Any, r: Resolver, code: str) -> None:
                 fail(code, f"phase {k!r} must be a milestone reference or an instant (4.1.1)")
     elif role == "expectation":
         timing = ctx.get("timing")
-        if not isinstance(timing, dict) or timing.get("type") not in TIMING_TYPES:
+        if not (isinstance(timing, dict) and isinstance(timing.get("type"), str) and timing["type"] in TIMING_TYPES):
             fail(code, "an expectation context needs a valid timing (6.2.1, 10.2.3)")
         tt = timing["type"]
         if tt == "at":
@@ -231,6 +231,8 @@ class Shape:
         self.triple = triple
         self.action = values.get("@action")
         self.is_act = "@action" in values
+        if self.is_act and not isinstance(self.action, str):
+            fail("10.2.4", "@action is a string (2.4.4)")
         self.extension = self.is_act and self.action not in ACTIONS
         ctx = r.item(triple[1])
         self.ctx_role = ctx.role if ctx else None
@@ -306,10 +308,7 @@ def _allowed(key: str, s: Shape) -> str | None:
 
 def _check_member_shape(key: str, v: Any, s: Shape) -> None:
     where = key
-    if key == "@action":
-        if not isinstance(v, str):
-            fail("10.2.4", "@action is a string (2.4.4)")
-    elif key in LIST_REF_MEMBERS:
+    if key in LIST_REF_MEMBERS:
         if not isinstance(v, list) or not all(is_ref(x) for x in v):
             fail("10.2.2", f"{key} must be a list of references (10.2.2)")
         for x in v:
@@ -328,7 +327,7 @@ def _check_member_shape(key: str, v: Any, s: Shape) -> None:
         if not _item_ref(v):
             fail("10.2.4", "@party is an Item reference (3.2.1)")
     elif key == "@outcome":
-        if v not in OUTCOMES.get(s.action, ()):
+        if not isinstance(v, str) or v not in OUTCOMES.get(s.action, ()):
             fail("10.2.4", f"{v!r} is not an outcome of {s.action} (7.3, 7.4.1, 8.3.1)")
     elif key in ("@effective", "@until", "@published"):
         _instant_or_fail(v, key)
@@ -376,7 +375,8 @@ def _check_member_shape(key: str, v: Any, s: Shape) -> None:
                                   and isinstance(v["name"], str) and isinstance(v["version"], str)):
             fail("10.2.4", "@interpretation is null or {\"name\", \"version\"} (7.3.8)")
     elif key == "@story":
-        if not isinstance(v, dict) or v.get("kind") not in STORY_KINDS or not _item_ref(v.get("subject")):
+        if not (isinstance(v, dict) and isinstance(v.get("kind"), str)
+                and v["kind"] in STORY_KINDS and _item_ref(v.get("subject"))):
             fail("10.2.4", "@story names its kind and an Item subject (7.2.1)")
         if v["kind"] == "conflict" and not isinstance(v.get("property"), str):
             fail("10.2.4", "a conflict story names its property (7.2.1)")
@@ -384,7 +384,8 @@ def _check_member_shape(key: str, v: Any, s: Shape) -> None:
         if not isinstance(v, list):
             fail("10.2.4", "@transitions is a list (7.2.3)")
         for t in v:
-            if not (isinstance(t, dict) and isinstance(t.get("property"), str) and t.get("transition") in TRANSITIONS):
+            if not (isinstance(t, dict) and isinstance(t.get("property"), str)
+                    and isinstance(t.get("transition"), str) and t["transition"] in TRANSITIONS):
                 fail("10.2.4", "each transition gives a property and a 5.6.2 transition (7.2.3)")
             for k in ("prior", "new"):
                 if t.get(k) is not None and not _assertion_ref(t.get(k)):

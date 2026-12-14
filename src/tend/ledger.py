@@ -13,6 +13,9 @@ from psycopg.types.json import Jsonb
 DDL = """
 CREATE SCHEMA IF NOT EXISTS ledger;
 CREATE TABLE IF NOT EXISTS ledger.meta (key text PRIMARY KEY, value text NOT NULL);
+CREATE TABLE IF NOT EXISTS ledger.projects (
+    id text PRIMARY KEY, schema_id uuid NOT NULL UNIQUE, settings jsonb NOT NULL);
+ALTER TABLE ledger.projects ADD COLUMN IF NOT EXISTS reader_profile text;
 CREATE TABLE IF NOT EXISTS ledger.items (
     id text PRIMARY KEY, kind text NOT NULL, label text, keys jsonb NOT NULL DEFAULT '[]',
     merged_into text, created_at timestamptz NOT NULL DEFAULT clock_timestamp());
@@ -216,15 +219,16 @@ class Ledger:
         else:
             self._q("DELETE FROM ledger.unprojected WHERE message_id=%s", (message_id,))
 
+    _MESSAGE_COLS = ("id", "provider", "provider_id", "thread_id", "stream_id", "producer_id",
+                     "recipients", "sent_at", "artifact")
+
     def message(self, id: str) -> dict | None:
-        r = self._q("SELECT id, provider, provider_id, thread_id, stream_id, producer_id, recipients, sent_at, "
-                    "artifact FROM ledger.messages WHERE id=%s", (id,))
-        keys = ("id", "provider", "provider_id", "thread_id", "stream_id", "producer_id", "recipients",
-                "sent_at", "artifact")
-        return dict(zip(keys, r[0])) if r else None
+        rows = self._q(f"SELECT {', '.join(self._MESSAGE_COLS)} FROM ledger.messages WHERE id=%s", (id,))
+        return dict(zip(self._MESSAGE_COLS, rows[0])) if rows else None
 
     def messages(self) -> list[dict]:
-        return [self.message(r[0]) for r in self._q("SELECT id FROM ledger.messages ORDER BY id")]
+        rows = self._q(f"SELECT {', '.join(self._MESSAGE_COLS)} FROM ledger.messages ORDER BY id")
+        return [dict(zip(self._MESSAGE_COLS, row)) for row in rows]
 
     def add_claim(self, c: Claim) -> None:
         self._q("INSERT INTO ledger.claims (id, message_id, ordinal, kind, subject_id, property, value, form, "

@@ -1,7 +1,7 @@
-"""Public interface of the Attedra 0.1.0 reference library.
+"""Public interface of the Attedra 0.2.0 base reference library.
 
 The conformance runner (conformance/run.py) uses only this module and errors.WriteError.
-Semantics: Attedra_Specification.md (0.1.0, preliminary). Result shapes, references and
+Semantics: Attedra_Specification.md (§§1–12). Result shapes, references and
 error codes: conformance/README.md.
 
 Every write is one transaction on the given psycopg connection; a failed write raises
@@ -127,8 +127,7 @@ class Session:
     def read(self, name: str, args: dict[str, Any]) -> dict:
         """Run a §9 read by its conformance name (README §5) and return its result shape."""
         conn = self.conn
-        if conn.info.transaction_status != 0:
-            conn.rollback()
+        # Nested calls use a savepoint and leave the caller’s transaction intact.
         with conn.transaction(force_rollback=True), self._scope():
             self.store.no_jit()
             return self._reader.read(name, args)

@@ -361,6 +361,7 @@ class Episode:
     start_records: list = field(default_factory=list)  # 7.6.4, 7.6.6: the records of the beginning
     end_matched: tuple = ()  # 5.5.4: an alignment that matches only under a normalization's interpretation
     start_by_interp: bool = False  # the interval begins because the interpretation in force changed
+    end_candidates: list = field(default_factory=list)  # 7.6.6: the cause alone can vary
 
     @property
     def end_record(self) -> Rec | None:
@@ -387,6 +388,44 @@ def _state_interp(st: InForce) -> Interpretation:
     if st.interp is not None:
         return st.interp
     return st.candidates[0][0] if st.candidates else LITERAL
+
+
+def _departure_end(acc: Account, episode: Episode, subject: str, prop: str, sides: tuple,
+                   sched: Schedule, departures: dict[int, SideStep]) -> None:
+    """7.2.6, 7.6.6: either side leaving ends disagreement. Compare simultaneous
+    departures before grouping the possible first departures by their actual cause."""
+    at = episode.end
+    records = sorted_recs([r for step in departures.values() for r in step.records])
+    # A qualifying moment can be later than the evidence that fulfills the requirement.
+    # Its earlier occurrence does not order it before another departure at this instant.
+    if len(departures) > 1 and all(_k(acc._time_for_order(r)) == _k(at) for r in records):
+        records = acc.earliest_of(records)
+    eligible = {r.triple for r in records}
+    groups: dict[str, list] = {}
+    matched = []
+    for index, step in departures.items():
+        recs = [r for r in step.records if r.triple in eligible]
+        if not recs:
+            continue
+        if step.cause_kind == "fulfill":
+            cause = "fulfillment"
+            matched.extend(step.matched_by)
+        else:
+            # A correction can expose an earlier withdrawal (7.2.6(b)).
+            corr = _correction_causing_absence(acc, subject, prop, sides[index], at, sched, recs[0])
+            cause = "correction" if corr is not None else "withdrawal"
+            if corr is not None:
+                recs = [corr]
+        groups.setdefault(cause, []).extend(recs)
+    episode.end_records = sorted_recs([r for recs in groups.values() for r in recs])
+    if len(groups) == 1:
+        episode.end_kind = next(iter(groups))
+        episode.end_matched = tuple(sorted_recs(matched))
+    else:
+        # Flatten any competing publication instants into definite candidates as well.
+        for cause, recs in sorted(groups.items()):
+            content = end_content(at, recs, cause, matched=matched if cause == "fulfillment" else ())
+            episode.end_candidates.extend(content_variants(content))
 
 
 def build_timeline(acc: Account, subject: str, prop: str, sides: tuple[Side, Side], sched: Schedule,
@@ -467,30 +506,8 @@ def build_timeline(acc: Account, subject: str, prop: str, sides: tuple[Side, Sid
                     current.end_kind = "normalization"
                     current.end_records = norm_recs
             else:
-                gone_sides = [s for s in (0, 1) if s in causes and not states[s].present]
-                gone_steps = [causes[s] for s in gone_sides]
-                kinds = {g.cause_kind for g in gone_steps}
-                if gone_steps and len(kinds) == 1:
-                    gone = gone_steps[0]
-                    recs = sorted_recs([r for g in gone_steps for r in g.records])
-                else:
-                    first = first_by_identifier([g.cause for g in gone_steps])
-                    gone = next((g for g in gone_steps if g.cause is first), gone_steps[0] if gone_steps else main)
-                    recs = list(gone.records) if gone else []
-                current.end_kind = "fulfillment" if gone and gone.cause_kind == "fulfill" else "withdrawal"
-                current.end_records = recs
-                if current.end_kind == "fulfillment":
-                    current.end_matched = gone.matched_by
-                gone_side = next((s for s in gone_sides if causes[s] is gone), None)
-                if current.end_kind == "withdrawal" and gone_side is not None:
-                    # 7.2.6(b): a side whose applicable value comes to be withdrawn only because
-                    # a correction changed the account ends the story with the correction as
-                    # its ending record, of kind `correction`
-                    corr = _correction_causing_absence(acc, subject, prop, sides[gone_side], at, sched,
-                                                       gone.cause if gone else None)
-                    if corr is not None:
-                        current.end_kind = "correction"
-                        current.end_records = [corr]
+                _departure_end(acc, current, subject, prop, sides, sched,
+                               {i: step for i, step in causes.items() if not step.state.present})
             current = None
         groups.append((at, (SideState(a.present, a.value, a.record), SideState(b.present, b.value, b.record)), new_status))
         status = new_status
@@ -883,7 +900,7 @@ class StoryInfo:
     episode: Episode | None = None
     start: Instant | None = None
     end: Instant | None = None
-    ending: dict | None = None  # {"kind", "records": [Rec], "at": Instant, "matched_by": (Rec, ...)}
+    ending: dict | None = None  # the derived end act's @period (7.6.6)
     continued_in: str | None = None
     tie: Instant | None = None
     empty_reason: str | None = None  # correction | normalization | interpretation
@@ -1039,9 +1056,11 @@ class Family:
                                 info.tied_with = tied
                             break
             info.end = ep.end
-            if ep.end is not None:
-                info.ending = {"kind": ep.end_kind, "records": list(ep.end_records), "at": ep.end,
-                               "matched_by": tuple(ep.end_matched)}
+            if ep.end_candidates:
+                info.ending = {"ambiguous": ep.end_candidates,
+                               "records": [assertion_ref(r.triple) for r in ep.end_records], "policy": None}
+            elif ep.end is not None:
+                info.ending = end_content(ep.end, ep.end_records, ep.end_kind, matched=ep.end_matched)
 
     def _normalization_mapping(self, tl: Timeline) -> None:
         """7.2.6, 7.3.2, 7.3.8: the stories of a family whose subject a normalization applies to.
@@ -1270,14 +1289,14 @@ def revision_priors(acc: Account, new: Rec, interp: Interpretation = LITERAL) ->
         prior = Classification("never_asserted")
         if carriers:
             latest = acc.latest_of(carriers)
-            l = latest[-1]
+            carrier = latest[-1]
             wd = None
-            for w, tg in acc.acts_targeting_triple(l.triple):
+            for w, tg in acc.acts_targeting_triple(carrier.triple):
                 if w.action == "withdraw" and tg.support is None and tg.prop in (None, p):
                     e = acc.effective(w)
                     if e is not None and occ is not None and _k(e) <= _k(occ):
                         wd = w
-            prior = Classification("withdrawn", withdrawn_by=wd, withdrawn=l) if wd else Classification("asserted", l.values[p], l)
+            prior = Classification("withdrawn", withdrawn_by=wd, withdrawn=carrier) if wd else Classification("asserted", carrier.values[p], carrier)
         cur = Classification("asserted", new.values[p], new)
         origin = (prior.origin or prior.withdrawn).triple if prior.kind != "never_asserted" else None
         out.append((p, origin, transition(prior, cur, interp, p)))
@@ -1861,8 +1880,7 @@ def _conflict_open(acc: Account, st: Story, info: StoryInfo, cutoff) -> tuple[st
     interval = {"start": start.text, "end": end.text if ended is True else None}
     ending = None
     if ended is True:
-        ending = _ending_out(info.ending["kind"], info.ending["records"], info.ending["at"],
-                             matched=info.ending.get("matched_by") or ())
+        ending = ending_of(acc, info.ending)
         open_ = "ended"
     elif started is True:
         open_ = "open"
@@ -2187,11 +2205,7 @@ def conflict_periods(acc: Account, st: Story, fam: Family | None) -> list[DPerio
         corr = _correction_for_story(acc, st)
         return [DPeriod(None, end_content(None, corr, "correction"))]
     begin = begin_content(info.start, info.start_records, "disagreement", info.tied_with)
-    end = None
-    if info.ending is not None:
-        end = end_content(info.ending["at"], info.ending["records"], info.ending["kind"],
-                          matched=info.ending.get("matched_by") or ())
-    return [DPeriod(begin, end)]
+    return [DPeriod(begin, info.ending)]
 
 
 def untimed_content(recs: list[Rec]) -> dict:

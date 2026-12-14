@@ -19,7 +19,7 @@ from typing import Any, Callable
 from .instants import Instant
 from .interpretations import LITERAL, Interpretation
 from .model import Rec
-from .values import compact, is_reserved_key, literal_equal, normalize, properties_of, to_result
+from .values import compact, is_reserved_key, literal_equal, properties_of, to_result
 from .view import Limitation, View
 
 
@@ -81,7 +81,7 @@ def withdrawals_of(view: View, r: Rec, prop: str | None, cutoff: Instant | None 
             definite.append(act)
         elif w is None:
             maybe.append(act)
-    key = lambda a: view.acc.sort_key(a)
+    key = view.acc.sort_key
     return sorted(definite, key=key), sorted(maybe, key=key)
 
 
@@ -93,7 +93,7 @@ def classify(view: View, subject: str, source: str, prop: str, cutoff: Instant |
     acc = view.acc
     included, maybe = [], []
     for r in acc.statements_about(subject, source):
-        if prop not in r.values or is_reserved_key(prop):
+        if is_reserved_key(prop) or not any(prop in v for v in acc.statement_versions(r)):
             continue
         w = include(r) if include is not None else view.statement_in(r, cutoff)
         if w is True:
@@ -131,31 +131,24 @@ def _outcomes(view: View, recs: list[Rec], prop: str, cutoff) -> list[tuple]:
     maximal Assertion (the latest by 5.2.1), deduplicated by value (4.5.3). Where tied
     corrections leave a record's corrected content unspecified (8.3.4), each candidate
     correction's content is an outcome."""
-    if not recs:
-        return [("never_asserted", None, None, None)]
-    latest = view.acc.latest_of(recs)
+    # A later record only rules out an earlier carrier if it supplies the property
+    # under every correction. This also handles several optional carriers in a row
+    # without dropping alternatives from earlier ties or reviving withdrawn values.
+    acc = view.acc
+    required = [r for r in recs if all(prop in v for v in acc.statement_versions(r))]
+    latest = [r for r in recs if not any(o is not r and acc.precedes(r, o) is True for o in required)]
     outs: list[tuple] = []
-    for l in latest:
-        tied = view.acc.ambiguous_corrections.get(("A", l.triple))
-        if tied:
-            for c in tied:
-                cv = view.acc.records[c].values if c in view.acc.records else {}
-                if cv.get("@outcome") == "replace" and isinstance(cv.get("@corrected"), dict) and prop in cv["@corrected"]:
-                    o = ("asserted", normalize(cv["@corrected"])[prop], l, None)
-                else:
-                    o = _outcomes(view, [r for r in recs if r is not l], prop, cutoff)[0] if len(recs) > 1 \
-                        else ("never_asserted", None, None, None)
-                if not any(_same_outcome(o, x) for x in outs):
-                    outs.append(o)
-            continue
-        definite, maybe = withdrawals_of(view, l, prop, cutoff)
+    if not required:
+        outs.append(("never_asserted", None, None, None))
+    for carrier in latest:
+        definite, maybe = withdrawals_of(view, carrier, prop, cutoff)
         cands = []
         if definite:
-            cands.append(("withdrawn", None, l, _earliest_withdrawal(view, definite)))
+            cands.append(("withdrawn", None, carrier, _earliest_withdrawal(view, definite)))
         else:
-            cands.append(("asserted", l.values[prop], l, None))
+            cands.extend(("asserted", v[prop], carrier, None) for v in acc.statement_versions(carrier) if prop in v)
             if maybe:
-                cands.append(("withdrawn", None, l, maybe[0]))
+                cands.append(("withdrawn", None, carrier, maybe[0]))
         for c in cands:
             if not any(_same_outcome(c, o) for o in outs):
                 outs.append(c)
@@ -184,7 +177,8 @@ def asserted_properties(view: View, subject: str, source: str) -> list[str]:
     """Properties the source has ever asserted about the subject, in the corrected account."""
     props: set[str] = set()
     for r in view.acc.statements_about(subject, source):
-        props |= set(properties_of(r.values))
+        for v in view.acc.statement_versions(r):
+            props.update(properties_of(v))
     return sorted(props)
 
 
@@ -211,7 +205,7 @@ def untimed_statements(view: View, subject: str, source: str) -> dict[str, list[
         why = acc.occurrence_issue(r)
         if why is None or why == "competing_publication_instants":
             continue
-        for p in properties_of(r.values):
+        for p in sorted({p for v in acc.statement_versions(r) for p in properties_of(v)}):
             out.setdefault(p, []).append(r)
     return out
 
@@ -255,7 +249,8 @@ def position_up_to(view: View, subject: str, source: str, named: Rec, extra: lis
 
 
 def sources_about(view: View, subject: str) -> list[str]:
-    return sorted({r.source for r in view.acc.statements_about(subject) if properties_of(r.values)})
+    return sorted({r.source for r in view.acc.statements_about(subject)
+                   if any(properties_of(v) for v in view.acc.statement_versions(r))})
 
 
 # ---------------------------------------------------------------------------------------

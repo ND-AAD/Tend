@@ -1,4 +1,4 @@
--- Attedra 0.1.0 (preliminary): reference schema.
+-- Attedra 0.2.0 base reference schema. Session uses the 0.1.0 triple wire format.
 -- Three tables only (spec I-1). Storage-level identity: triple uniqueness (2.3.2, I-2)
 -- and one Connection per ordered pair (2.2.1, I-4). No ON DELETE CASCADE: the only
 -- deletion is confirmed removal (8.5), executed by the library in one transaction.
@@ -190,9 +190,15 @@ CREATE INDEX assertions_extension_identifiers_gin ON assertions USING gin (ident
 -- Declared extension (spec 10.4.4, 10.3; conformance README §5, *Declared extension*). While
 -- any record carries the member @x-fixture-refs, a removal plan for an Item is refused. These
 -- partial indexes hold only the records that carry it in an object at any depth, so the check
--- (Store.declared_extension_in_store) reads none of the others. Their predicate is the
+-- (Store.blocking_extension) reads none of the others. Their predicate is the
 -- condition that check writes; they add no table, column or coordinate (I-1).
 CREATE INDEX assertions_declared_extension_idx ON assertions (item_id)
     WHERE "values" @? '$.** ? (exists (@."@x-fixture-refs"))';
 CREATE INDEX items_declared_extension_idx      ON items (id)
     WHERE definition @? '$.** ? (exists (@."@x-fixture-refs"))';
+
+-- A projected option control can hide Item and Assertion references (§13.1).
+CREATE INDEX assertions_opaque_evidence_idx ON assertions (item_id)
+    WHERE "values" @? '$.** ? (exists (@."@x-attedra-0.2.0"))';
+CREATE INDEX items_opaque_evidence_idx ON items (id)
+    WHERE definition @? '$.** ? (exists (@."@x-attedra-0.2.0"))';

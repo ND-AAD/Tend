@@ -62,9 +62,9 @@ from .transitions import (Unit, check_units, computed_periods_out, continued_in,
                           expectation_standing_recorded, expectation_unavailable, implemented,
                           is_own_interpretation, parents_of, periods_out, policy_open_recorded, recorded_periods,
                           story_state_recorded, transition_out, units_about)
-from .values import compact, is_assertion_ref, is_item_ref, literal_equal, parse_compact, ref_triple, to_result
-from .view import (Frame, Limitation, View, connection_active_at, connection_state, history,
-                   materialized_properties, resolve_frame, scope_members)
+from .values import compact, is_assertion_ref, is_item_ref, literal_equal, parse_record, ref_triple, to_result
+from .view import (Frame, Limitation, View, connection_state, history,
+                   materialized_properties, resolve_frame)
 
 class _EveryItem:
     """The subjects of a scoped read that names no scope: every Item in the store (README
@@ -325,6 +325,8 @@ class Reader:
                 out["literal"] = compute_literal()
             return out
         res["frame"] = view.frame.echo()
+        if name in LISTING_READS or name == "distributed_to":
+            view.membership.report(res)
         if view.frame.perspective is not None:
             res["excluded"] = sorted(compact(t) for t in view.excluded)
         if view.acc.discrepancies:
@@ -360,12 +362,22 @@ class Reader:
 
     # -- 9.2 submitted values -----------------------------------------------------------
 
+    def _record_ref(self, text: str) -> dict | None:
+        ref = parse_record(text)
+        # A legacy store can contain an Item whose ID is itself a compact
+        # Assertion or Connection. Never choose between two such records.
+        if ref and ref["@ref"] != "item" and self.store.item_exists(text):
+            return None
+        return ref
+
     def r_exact(self, args: dict) -> dict:
         """9.2.1: the record as recorded, every correction in the corrected account that
         targets it with the applicable one (8.3.4), the withdrawals that target it and the
         records that reference it; ``not_found`` for a triple that is not recorded, whether
         never written or permanently removed (8.5.5)."""
-        ref = parse_compact(args["ref"])
+        ref = self._record_ref(args["ref"])
+        if ref is None:
+            return {"status": "not_found"}
         if ref["@ref"] == "item":
             return self.r_item({"id": ref["id"]})
         if ref["@ref"] == "connection":
@@ -390,12 +402,12 @@ class Reader:
         withdrawals = sorted({w.triple for w, tg in acc.acts_targeting_triple(triple) if w.action == "withdraw"},
                              key=lambda t: acc.sort_key(acc.records[t]))
         # README §2: dependents are a set, listed sorted by compact form
-        dependents = sorted({a.triple for a in self.store.referencing_assertion(triple) if a.triple != triple}, key=compact)
+        dependents = sorted(self.store.assertion_dependents(triple))
         rec = acc.get(triple)
         out = {"status": "found", "values": to_result(raw.values),
                "corrections": [compact(t) for t in acc.corrections_applying(("A", triple))],
                "withdrawals": [compact(t) for t in withdrawals],
-               "dependents": [compact(t) for t in dependents],
+               "dependents": dependents,
                "kind": rec.kind if rec else acc.absent.get(triple, ("excluded",))[0]}
         if ("A", triple) in acc.ambiguous_corrections:
             # 8.3.4: tied corrections without @after evidence; none is applicable
@@ -568,15 +580,6 @@ class Reader:
 
     # -- 9.3 expectations -----------------------------------------------------------------
 
-    def _expectation_rec(self, acc: Account, ref: str) -> Rec | None:
-        r = parse_compact(ref)
-        if r.get("@ref") != "assertion":
-            return None
-        rec = acc.get(ref_triple(r))
-        if rec is None or rec.kind != "expectation":
-            return None
-        return rec
-
     def r_expectation(self, args: dict) -> dict:
         """9.3.1: whether the expectation is in force, its supports with their coverage and,
         per property, its standing with the fulfilling or withdrawing records, the timing
@@ -585,14 +588,16 @@ class Reader:
         standing and periods are read from the recorded transitions, also where the reference
         does not have that interpretation; otherwise they are computed, and a computation that
         needs an interpretation the reference does not have is that limitation (7.6.14)."""
-        ref = parse_compact(args["ref"])
+        ref = self._record_ref(args["ref"])
+        if ref is None or ref["@ref"] != "assertion":
+            return {"status": "not_found"}
         triple = ref_triple(ref)
         acc, _ = self._load(args.get("frame"), set(triple))
         view, lim = self._frame(acc, args)
         if lim:
             return lim
-        rec = self._expectation_rec(acc, args["ref"])
-        if rec is None:
+        rec = acc.get(triple)
+        if rec is None or rec.kind != "expectation":
             if triple in acc.relocated:
                 corr, repl = acc.relocated[triple]
                 return self._finish(view, {"limitation": "relocated", "correction": compact(corr),
@@ -821,7 +826,7 @@ class Reader:
         filt = args.get("attention_filter")
 
         def compute(v: View):
-            members = scope_members(acc, v.frame.scope, v.cutoff)
+            members = v.membership.members
             out = {"open": [], "upcoming": [], "ambiguous": [], "limitations": []}
             recs = [r for r in sorted((r for r in acc.records.values() if r.kind == "expectation"), key=lambda r: r.triple)
                     if members is None or r.item in members]
@@ -834,14 +839,14 @@ class Reader:
                 where, work = self._work(*deriv.of(v, rec))
                 if where not in out:
                     continue
-                if attention is None and where != "limitations":
+                if (attention is None or rec.item in v.membership.uncertain) and where != "limitations":
                     where = "ambiguous"
                 out[where].append(work)
             out["filter"] = filt
             return out
 
         res = compute(view)
-        members = scope_members(acc, view.frame.scope, view.cutoff)
+        members = view.membership.members
         return self._finish(view, res, "open_work", subjects=self._scope_subjects(members))
 
     def r_expectations_about(self, args: dict) -> dict:
@@ -965,7 +970,9 @@ class Reader:
         perspective and interpretation; where it names none, equality is under the one in
         force for the subject at the later Assertion's occurrence time."""
         subject, source = args["subject"], args["source"]
-        fa, ta = parse_compact(args["from_assertion"]), parse_compact(args["to_assertion"])
+        fa, ta = self._record_ref(args["from_assertion"]), self._record_ref(args["to_assertion"])
+        if not all(r and r["@ref"] == "assertion" for r in (fa, ta)):
+            return {"status": "not_found"}
         seeds = {subject, source} | set(ref_triple(fa)) | set(ref_triple(ta))
         acc, _ = self._load(args.get("frame"), seeds)
         view, lim = self._frame(acc, args)
@@ -1244,7 +1251,7 @@ class Reader:
         ev.result.setdefault("standing", {})["open"] = state
 
     def _evaluate_scope_stories(self, view: View, attention_filter: str | None):
-        members = scope_members(view.acc, view.frame.scope, view.cutoff)
+        members = view.membership.members
         stories = [s for s in all_stories(view.acc, None) if members is None or s.subject in members]
         if view.frame.perspective is None:
             if not self.derive:
@@ -1281,14 +1288,14 @@ class Reader:
         return evals
 
     @staticmethod
-    def _supersede(evals) -> tuple[list, list, list, list]:
+    def _supersede(evals, uncertain) -> tuple[list, list, list, list]:
         """9.5.3: the open stories, a conflict-story family's disagreement counted once."""
         listed, superseded, ambiguous, limitations = [], [], [], []
         by_family: dict[tuple, list] = {}
         for ev in evals:
             if ev.open == "limitation":
                 limitations.append(ev)
-            elif ev.open == "ambiguous":
+            elif ev.open == "ambiguous" or (ev.open == "open" and ev.story.subject in uncertain):
                 ambiguous.append(ev)
             elif ev.open == "open":
                 fam = ev.story.family if ev.story.kind == "conflict" else None
@@ -1318,7 +1325,7 @@ class Reader:
         filter, superseding is decided first; an ignored story is then omitted, and one whose
         attention reads `ambiguous` is listed among the ambiguous entries in its place."""
         evals = self._evaluate_scope_stories(view, filt)
-        listed, superseded, ambiguous, limitations = self._supersede(evals)
+        listed, superseded, ambiguous, limitations = self._supersede(evals, view.membership.uncertain)
         if filt == "ignore":
             kept = []
             for ev in listed:
@@ -1346,7 +1353,7 @@ class Reader:
             return {"stories": _ids(listed), "count": len(listed), "superseded": _ids(superseded),
                     "ambiguous": _ids(ambiguous), "limitations": _ids(limitations), "filter": filt}
 
-        members = scope_members(acc, view.frame.scope, view.cutoff)
+        members = view.membership.members
         return self._finish(view, compute(view), "open_stories",
                             lambda: compute(View(acc, Frame(view.cutoff, view.frame.perspective, LITERAL, view.frame.scope))),
                             subjects=self._scope_subjects(members))
@@ -1368,7 +1375,7 @@ class Reader:
                     "ambiguous": _ids(ambiguous + [ev for ev in listed if ev.review == "ambiguous"]),
                     "limitations": _ids(limitations), "filter": filt}
 
-        members = scope_members(acc, view.frame.scope, view.cutoff)
+        members = view.membership.members
         return self._finish(view, compute(view), "pending_review",
                             lambda: compute(View(acc, Frame(view.cutoff, view.frame.perspective, LITERAL, view.frame.scope))),
                             subjects=self._scope_subjects(members))
@@ -1387,7 +1394,7 @@ class Reader:
         if lim:
             return lim
         filt = args.get("attention_filter")
-        members = scope_members(acc, view.frame.scope, view.cutoff)
+        members = view.membership.members
         res = self._what_remains(view, members, filt)
         return self._finish(view, res, "what_remains", subjects=self._scope_subjects(members))
 
@@ -1396,7 +1403,7 @@ class Reader:
         lists: dict[str, list] = {"open": [], "upcoming": [], "superseded": [], "ambiguous": [], "limitations": []}
         evals = self._evaluate_scope_stories(view, filt)
         story_open = {ev.story.id: ev.open for ev in evals}
-        listed, superseded, ambiguous, limitations = self._supersede(evals)
+        listed, superseded, ambiguous, limitations = self._supersede(evals, view.membership.uncertain)
         cache: dict = {}
         exp_recs = [r for r in sorted((r for r in acc.records.values() if r.kind == "expectation"), key=lambda r: r.triple)
                     if members is None or r.item in members]
@@ -1472,6 +1479,8 @@ class Reader:
                                                  "record": compact(act)})
                 continue
             for where, entry in self._expectation_remains(*deriv.of(view, rec), filt, open_of):
+                if rec.item in view.membership.uncertain and where in ("open", "upcoming"):
+                    where = "ambiguous"
                 lists[where].append(entry)
                 if where in ("open", "upcoming"):
                     for parent in entry["parents"]:
@@ -1615,7 +1624,9 @@ class Reader:
         view, lim = self._frame(acc, {"frame": spec}, inforce=False)
         if lim:
             return lim
-        members = scope_members(acc, view.frame.scope, view.cutoff)
+        members = view.membership.members
+        if members is not None:
+            members = members - view.membership.uncertain
         diffs, unverified = check_units(acc, units_about(acc, members))
         diffs.sort(key=lambda d: (d.unit.id, 1 if d.act is None else 0,
                                   compact(d.act.rec.triple) if d.act is not None else "", d.position))
@@ -1624,6 +1635,7 @@ class Reader:
         # README §5 `transition_check`: record perspective and interpretation null, without
         # `normalization`
         view.frame.inforce = {"interpretation": None, "interpretation_version": None}
+        view.membership.report(res)
         res["frame"] = view.frame.echo()
         return res
 
@@ -1683,19 +1695,21 @@ class Reader:
         view, lim = self._frame(acc, args)
         if lim:
             return lim
-        members = scope_members(acc, view.frame.scope, view.cutoff)
+        members = view.membership.members
         pview = View(acc, Frame(view.cutoff, participant, view.interp, view.frame.scope))
-        recs = []
+        recs, uncertain = [], []
         for r in acc.records.values():
             if r.kind != "statement":
                 continue
             if members is not None and r.item not in members:
                 continue
             if pview.statement_in(r) is True:
-                recs.append(r)
+                (uncertain if r.item in view.membership.uncertain else recs).append(r)
         recs.sort(key=acc.sort_key)
-        return self._finish(view, {"participant": participant, "records": [compact(r.triple) for r in recs]},
-                            "distributed_to", subjects=self._scope_subjects(members, participant))
+        res = {"participant": participant, "records": [compact(r.triple) for r in recs]}
+        if uncertain:
+            res["ambiguous"] = sorted(compact(r.triple) for r in uncertain)
+        return self._finish(view, res, "distributed_to", subjects=self._scope_subjects(members, participant))
 
     # -- 9.9 adjacency --------------------------------------------------------------------
 
@@ -1708,12 +1722,16 @@ class Reader:
         view, lim = self._frame(acc, args)
         if lim:
             return lim
-        outgoing, incoming, hist, ignored = [], [], {}, {}
+        outgoing, incoming, hist, ignored, ambiguous = [], [], {}, {}, {}
         for pair in sorted(acc.rs.connections):
             if item not in pair:
                 continue
             cs = connection_state(acc, pair)
-            if connection_active_at(cs, view.cutoff) is True:
+            state = cs.at(view.cutoff)
+            key = f"{pair[0]}->{pair[1]}"
+            if state.active is None or (args.get("history") and state.ambiguous):
+                ambiguous[key] = state.ambiguous
+            if state.active is True:
                 if pair[0] == item:
                     outgoing.append(pair[1])
                 if pair[1] == item:
@@ -1722,13 +1740,14 @@ class Reader:
                 if cs.connected_at is None or (view.cutoff is not None
                                                and T.at_or_before(cs.connected_at, view.cutoff) is not True):
                     continue  # created after the cutoff (9.1.1)
-                key = f"{pair[0]}->{pair[1]}"
-                hist[key] = history(cs, view.cutoff)
-                ign = [compact(r.triple) for t, _k, r, eff in cs.events
-                       if not eff and (view.cutoff is None or T.at_or_before(t, view.cutoff) is True)]
+                if not state.ambiguous:
+                    hist[key] = history(cs, state)
+                ign = [compact(r.triple) for _t, _k, r, eff in state.events if eff is False]
                 if ign:
                     ignored[key] = ign
         res: dict[str, Any] = {"outgoing": sorted(outgoing), "incoming": sorted(incoming)}
+        if ambiguous:
+            res["ambiguous"] = ambiguous
         if args.get("history"):
             res["history"] = hist
             if ignored:

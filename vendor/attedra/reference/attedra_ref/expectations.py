@@ -27,12 +27,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import instants as T
+from .account import Account
 from .instants import Instant
 from .interpretations import LITERAL, Interpretation
 from .model import Rec, Triple, ref_list
 from .normalization import InForce, Schedule, compact_or_list, subject_schedule
 from .positions import classify
-from .values import compact, is_assertion_ref, is_item_ref, literal_equal, properties_of, ref_triple, to_result
+from .values import canonical, compact, is_assertion_ref, is_item_ref, literal_equal, properties_of, ref_triple, to_result
 from .view import Limitation, View, tri_and, tri_or
 
 
@@ -417,15 +418,15 @@ class Expectation:
             latest = acc.latest_of(usable)
             if len(latest) > 1:
                 return None
-            l = latest[0]
+            carrier = latest[0]
             withdrawn = False
-            for w_, tg in acc.acts_targeting_triple(l.triple):
+            for w_, tg in acc.acts_targeting_triple(carrier.triple):
                 if w_.action == "withdraw" and tg.support is None and view.act_in(w_) is True:
                     e = acc.effective(w_)
                     if e is not None and T.at_or_before(e, at) is True:
                         withdrawn = True
             if not withdrawn:
-                out.append((src, l.values["@eligible"], l))
+                out.append((src, carrier.values["@eligible"], carrier))
         return out
 
     def qualifies(self, a: Rec, occ: Instant) -> tuple[bool | None, str | None]:
@@ -464,6 +465,46 @@ class Expectation:
         return None, "criteria_disagree"
 
     # -- fulfillment (6.5) -----------------------------------------------------------------
+
+    def correction_ties(self, prop: str, cutoff: Instant | None) -> dict[tuple, list[Triple]]:
+        """Unresolved statement corrections that can change this property's evidence.
+        Resolve each statement as a whole so its presence, value, qualification and
+        supersession of earlier evidence always describe the same history (8.3.4)."""
+        acc = self.acc
+        if not acc.ambiguous_corrections:
+            return {}
+        relevant = set()
+        for a in acc.statements_about(self.rec.item, None if self.eligibility else self.rec.source):
+            if self.view.within(acc.occurrence(a), cutoff) is False:
+                continue
+            if not any(prop in v for v in acc.statement_versions(a)):
+                continue
+            # The account already supplies common values. A correction that only
+            # changes a different property does not introduce another case here.
+            if prop not in a.values or any("@after" in v and "@after" not in a.values
+                                           for v in acc.statement_versions(a)):
+                relevant.add(a.triple)
+            if self.eligibility or self.view.frame.perspective is not None:
+                relevant.add((a.source, a.context, a.source))
+        if self.eligibility:
+            relevant.update(r.triple for r in acc.statements_about(self.rec.source)
+                            if any("@eligible" in v for v in acc.statement_versions(r)))
+        return {k: ts for k, ts in sorted(acc.ambiguous_corrections.items()) if k[0] == "A" and k[1] in relevant}
+
+    def correction_resolutions(self, ties):
+        """Evaluate only ties relevant to this property, preserving the original frame."""
+        options = []
+        for candidates in ties.values():
+            distinct = {}
+            for t in candidates:
+                values = self.acc.get(t).values
+                key = (values.get("@outcome"), canonical(values.get("@corrected")))
+                distinct.setdefault(key, t)
+            options.append([distinct[k] for k in sorted(distinct, key=repr)])
+        for choices in itertools.product(*options):
+            acc = Account(self.acc.rs, resolutions=dict(zip(ties, choices)))
+            view = View(acc, self.view.frame, self.view.excluded)
+            yield Expectation(view, acc.get(self.rec.triple), schedule=self.sched)
 
     def candidates(self, prop: str, cutoff: Instant | None = None,
                    lenient: bool = False) -> tuple[list[Candidate], list[dict]]:
@@ -601,6 +642,23 @@ class Expectation:
             return {"standing": "limitation", "limitation": "relocated_reference",
                     "correction": compact(corr), "record": compact(act)}
         cutoff = cutoff if cutoff is not None else self.view.cutoff
+        ties = self.correction_ties(prop, cutoff)
+        if not ties:
+            res, unqualified = self._standing(prop, cutoff)
+        else:
+            results = [e._standing(prop, cutoff) for e in self.correction_resolutions(ties)]
+            # Only report a failure to qualify if every resolution agrees about it.
+            unqualified = [u for u in results[0][1] if all(u in others for _, others in results[1:])]
+            distinct = []
+            for candidate, _ in results:
+                if candidate not in distinct:
+                    distinct.append(candidate)
+            res = distinct[0] if len(distinct) == 1 else {
+                "standing": "ambiguous", "candidates": distinct,
+                "records": sorted(compact(t) for ts in ties.values() for t in ts)}
+        return self._decorate(res, prop, cutoff, unqualified, with_current)
+
+    def _standing(self, prop: str, cutoff: Instant | None) -> tuple[dict, list[dict]]:
         cands, unqualified = self.candidates(prop, cutoff)
         definite = [c for c in cands if c.status is True]
         maybe = [c for c in cands if c.status is None]
@@ -613,8 +671,8 @@ class Expectation:
                 criteria = {r.triple: r for c in maybe for r in self._disagreeing_criteria.get(c.evidence.triple, [])}
                 if criteria:
                     res["criteria"] = sorted(compact(t) for t in criteria)
-                return self._decorate(res, prop, cutoff, unqualified, with_current)
-        return self._decorate(pess, prop, cutoff, unqualified, with_current)
+                return res, unqualified
+        return pess, unqualified
 
     def _decorate(self, res: dict, prop: str, cutoff, unqualified, with_current) -> dict:
         """The members every standing carries where they apply (README §5 <standing>); the
@@ -780,6 +838,10 @@ class Expectation:
         kind, _ = self.requirement(prop)
         if kind != "value" or prop not in self.rec.values:
             return False
+        ties = self.correction_ties(prop, at)
+        if ties:
+            votes = {e.present_for(prop, at) for e in self.correction_resolutions(ties)}
+            return votes.pop() if len(votes) == 1 else None
         strict = self._present(prop, at, lenient=False)
         lenient = self._present(prop, at, lenient=True)
         return strict if strict == lenient else None

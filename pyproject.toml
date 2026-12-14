@@ -1,10 +1,10 @@
 [project]
 name = "tend"
-version = "0.0.1"
-description = "Tend: a personal assistant built on Attedra 0.1.0 (first slice)"
+version = "0.3.2.dev1"
+description = "Tend personal assistant with Attedra commitments and project coordination"
 requires-python = ">=3.12"
 dependencies = [
-    "attedra-ref",
+    "attedra-ref==0.3.2.dev1",
     "psycopg[binary]==3.3.6",
     "anthropic>=0.40",
 ]

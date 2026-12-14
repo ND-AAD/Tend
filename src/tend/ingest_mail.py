@@ -8,7 +8,6 @@ import random
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime
 
 import psycopg
 
@@ -96,7 +95,7 @@ class MailIngest:
     def record(self, mail: dict) -> dict:
         producer = person(self.cfg, mail["from"])
         recipients = sorted({person(self.cfg, r) for r in mail.get("to", []) + mail.get("cc", [])} - {producer})
-        sent = instants.from_datetime(datetime.fromisoformat(mail["sent_at"].replace("Z", "+00:00")))
+        sent = instants.from_provider(mail["sent_at"])
         mid = ids.event("gmail", mail["id"])
         return {"id": mid, "provider": "gmail", "provider_id": mail["id"],
                 "thread_id": ids.thread("gmail", mail["thread_id"]), "stream_id": ids.stream(producer),
@@ -121,6 +120,10 @@ class MailIngest:
         decided: list[tuple[Claim, dict, Resolution]] = []
         notes: list[tuple[str, dict]] = []
         for i, p in enumerate(self.extractor.extract(body, msg, the_pack)):
+            if not isinstance(p, dict):
+                notes.append(self._refusal(msg, i, "bad_proposal", {}))
+                out.refused.append((i, "bad_proposal"))
+                continue
             try:
                 claim, mention = self.audit(p, i, msg, body, the_pack, notes)
             except Refused as r:
@@ -178,7 +181,7 @@ class MailIngest:
               notes: list | None = None) -> tuple[Claim, dict]:
         notes = [] if notes is None else notes
         quote = p.get("quote") or ""
-        if not quote or _collapse(quote) not in _collapse(body):
+        if not isinstance(quote, str) or not quote.strip() or _collapse(quote) not in _collapse(body):
             raise Refused("quote_not_in_body")
         kind, form = p.get("kind"), p.get("form", "value")
         if kind not in ("statement", "commitment") or form not in ("value", "ask") \
@@ -186,23 +189,32 @@ class MailIngest:
             raise Refused("bad_kind")
         mentions = p.get("mentions") or []
         si = p.get("subject")
-        if not isinstance(si, int) or not 0 <= si < len(mentions):
+        if (not isinstance(mentions, list) or type(si) is not int or not 0 <= si < len(mentions)
+                or not isinstance(mentions[si], dict)):
             raise Refused("bad_subject")
         mention = dict(mentions[si])
+        if (mention.get("resolution") not in ("existing", "new", "unsure")
+                or not all(isinstance(mention.get(k, ""), str) for k in ("text", "kind", "item_id", "label"))
+                or not mention.get("text", "").strip()):
+            raise Refused("bad_subject")
         known = {e["id"]: e for e in the_pack["items"]}
         if mention.get("resolution") == "existing" and mention.get("item_id") not in known:
             mention["resolution"] = "unsure"
         subject_kind = known[mention["item_id"]]["kind"] if mention.get("resolution") == "existing" \
             else mention.get("kind")
         prop, value = p.get("property"), p.get("value")
-        ok = prop in schema.PROPERTIES.get(subject_kind, {}) if form == "ask" \
+        ok = isinstance(prop, str) and (
+            prop in schema.PROPERTIES.get(subject_kind, {}) if form == "ask"
             else schema.check_value(subject_kind, prop, value)
+        )
         if not ok:
             notes.append(("vocabulary_gap", {"kind": subject_kind, "property": prop, "value": value}))
             raise Refused("property_outside_schema", kind=subject_kind, property=prop)
         allowed = {msg["producer_id"], *msg["recipients"], self.cfg.owner_id}
-        obligated, party = person(self.cfg, p.get("obligated")), person(self.cfg, p.get("party"))
         if kind == "commitment":
+            if not all(isinstance(p.get(k, ""), str) for k in ("obligated", "party")):
+                raise Refused("person_not_in_message")
+            obligated, party = person(self.cfg, p.get("obligated")), person(self.cfg, p.get("party"))
             if obligated not in allowed or (party or obligated) not in allowed:
                 raise Refused("person_not_in_message", obligated=obligated, party=party)
         else:
@@ -210,15 +222,18 @@ class MailIngest:
         flags: list[str] = []
         deadline = None
         dl = p.get("deadline")
-        if dl and kind == "commitment":
+        if dl is not None and kind == "commitment":
+            words = dl.get("text") if isinstance(dl, dict) else None
             try:
-                if _collapse(dl.get("text", "")).lower() not in _collapse(body).lower():
+                if (not isinstance(words, str) or not words.strip()
+                        or _collapse(words).lower() not in _collapse(body).lower()):
+                    words = None
                     raise deadlines.DeadlineRefused("deadline words are not in the message")
-                deadline = deadlines.resolve(dl["text"], dl["value"], msg["sent_at"])
+                deadline = deadlines.resolve(words, dl.get("value"), msg["sent_at"])
             except deadlines.DeadlineRefused as e:
                 flags.append("deadline_unchecked")
                 notes.append(("deadline_refused", {"message": msg["id"], "ordinal": ordinal, "why": str(e),
-                                                   "text": dl.get("text")}))
+                                                   "text": words}))
         mention["kind"] = subject_kind
         claim = Claim(id=ids.claim(msg["id"], ordinal, EXTRACTOR), message_id=msg["id"], ordinal=ordinal,
                       kind=kind, subject_id="", property=prop, value=None if form == "ask" else value,
@@ -287,7 +302,10 @@ class MailIngest:
                 order = candidates[:]
                 random.Random(seed).shuffle(order)
                 v = self.resolver.resolve(mention, excerpt, order, seed)
-                choice = v.get("choice")
+                choice = v.get("choice") if isinstance(v, dict) else None
+                if not isinstance(choice, str) or (choice == "new" and not isinstance(v.get("label", ""), str)):
+                    notes.append(("invalid_vote", {"message": msg["id"], "seed": seed}))
+                    continue
                 if as_new and choice in as_new:
                     choice, v = "new", {**v, "label": as_new[choice]}
                 if choice == "new":
@@ -506,8 +524,8 @@ class MailIngest:
         def met_before(k: Claim, km: dict, sm: dict) -> bool:
             return any(t.kind == "statement" and root[t.id] == root[k.id] and t.property == k.property
                        and t.value == k.value and t.id != s_id[0]
-                       and instants.sort_key(km["sent_at"]) <= instants.sort_key(tm["sent_at"])
-                       < instants.sort_key(sm["sent_at"]) for t, tm in pairs)
+                       and instants.at_or_after(tm["sent_at"], km["sent_at"])
+                       and instants.after(sm["sent_at"], tm["sent_at"]) for t, tm in pairs)
 
         s_id = [""]
 
@@ -517,7 +535,7 @@ class MailIngest:
             s_id[0] = s.id
             return any(k.kind == "commitment" and k.form == "value" and root[k.id] == root[s.id]
                        and k.property == s.property and k.value == s.value
-                       and instants.sort_key(km["sent_at"]) <= instants.sort_key(sm["sent_at"])
+                       and instants.at_or_after(sm["sent_at"], km["sent_at"])
                        and (km["thread_id"] == sm["thread_id"] or people(km) & people(sm))
                        and not met_before(k, km, sm)
                        for k, km in pairs)
@@ -536,7 +554,7 @@ class MailIngest:
             if c.kind != "commitment" or c.form != "value" or c.id in withdrawn:
                 continue
             after = [(s, sm) for s, sm in pairs if s.kind == "statement" and s.property == c.property
-                     and s.value == c.value and instants.sort_key(sm["sent_at"]) >= instants.sort_key(m["sent_at"])]
+                     and s.value == c.value and instants.at_or_after(sm["sent_at"], m["sent_at"])]
             if any(root[s.id] == root[c.id] for s, _ in after):
                 continue           # met where it was placed
             for s, sm in after:
@@ -634,7 +652,7 @@ class MailIngest:
         the review queue."""
         done = []
         for h in self.ledger.holds():
-            if instants.parse(now)[0] < instants.parse(h["hold_until"])[0]:
+            if not instants.at_or_after(now, h["hold_until"]):
                 continue
             c = self.ledger.claim(h["claim_id"])
             self.ledger.drop_hold(h["claim_id"])

@@ -8,19 +8,25 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 import attedra_ref.api
 from attedra_ref.api import Session
-from attedra_ref.errors import WriteError
+from attedra_ref.values import compact_id
+from psycopg.errors import DependentObjectsStillExist
 
-from . import ids, instants
+from . import ids, instants, wire
 from .config import Config
 from .ledger import Claim, Ledger
 
 SCHEMA_SQL = Path(attedra_ref.api.__file__).resolve().parents[1] / "schema.sql"
+# Session retains the triple store. This is the rule set used to maintain its transitions.
+PROJECTION_PROFILE = "attedra-base/0.3.2.dev1"
+_PREVIOUS_PROFILE = "attedra-base/0.2.0"
+_SCHEMA = re.compile(r"proj_[1-9][0-9]{0,57}")  # PostgreSQL identifiers are at most 63 bytes
 
 
 def R(id: str) -> dict:
@@ -72,9 +78,6 @@ class Projector:
         self._current: str | None = None
         self._held = 0
         self.lock_wait = float(os.environ.get("TEND_LOCK_WAIT", "300"))
-        schema = ledger.meta("projection_schema")
-        if schema:
-            self._use(schema)
 
     # -- one command at a time (SPEC §8.2) ------------------------------------------------------
     @contextmanager
@@ -97,8 +100,13 @@ class Projector:
                 time.sleep(0.05)
         self._held = 1
         try:
-            current = self.ledger.meta("projection_schema")
-            if current and current != getattr(self, "schema", None):
+            state = dict(self.ledger._q("SELECT key, value FROM ledger.meta "
+                                        "WHERE key IN ('projection_schema', 'projection_profile')"))
+            current = state.get("projection_schema")
+            profile = state.get("projection_profile")
+            if profile is not None and (profile not in (PROJECTION_PROFILE, _PREVIOUS_PROFILE) or current is None):
+                raise RebuildFailed(f"Unsupported projection profile or missing schema: {profile!r}")
+            if current is not None and current != getattr(self, "schema", None):
                 self._use(current)
             yield
         finally:
@@ -108,26 +116,90 @@ class Projector:
                     c.execute("SELECT pg_advisory_unlock(%s)", (LOCK_KEY,))
 
     # -- schema management -------------------------------------------------------------------
-    def _use(self, schema: str) -> None:
-        with self.conn.cursor() as c:
-            c.execute(f'SET search_path TO "{schema}"')
-        self.schema = schema
-
-    def _create(self, schema: str) -> None:
+    def _use(self, schema: str, *, creating: bool = False) -> None:
+        if not _SCHEMA.fullmatch(schema):
+            raise RebuildFailed(f"Invalid projection schema: {schema!r}")
         with self.conn.transaction(), self.conn.cursor() as c:
-            c.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            c.execute(f'CREATE SCHEMA "{schema}"')
             c.execute(f'SET search_path TO "{schema}"')
-            c.execute(SCHEMA_SQL.read_text())
+            if c.execute("SELECT current_schema()").fetchone()[0] != schema:
+                raise RebuildFailed(f"Missing projection schema: {schema}")
+            if not creating:
+                # A numeric suffix alone does not identify a Tend store.
+                tables = c.execute("SELECT count(*) FROM pg_class WHERE relnamespace = %s::regnamespace "
+                                   "AND relkind = 'r' AND relname IN ('items', 'assertions', 'connections')",
+                                   (schema,)).fetchone()[0]
+                if tables != 3 or not c.execute(f'SELECT 1 FROM "{schema}".items WHERE id=%s AND kind=%s',
+                                                (ids.SCOPE, "scope")).fetchone():
+                    raise RebuildFailed(f"Not a Tend projection: {schema}")
         self.schema = schema
-        self._fixed()
 
+    def _create(self, old: str | None) -> str:
+        """Allocate an unused name inside the caller's transaction. Never replace a collision."""
+        n = int(old.split("_")[1]) + 1 if old else 1
+        with self.conn.cursor() as c:
+            while True:
+                schema = f"proj_{n}"
+                if not _SCHEMA.fullmatch(schema):
+                    raise RebuildFailed("Projection schema identifier exhausted")
+                if not c.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (schema,)).fetchone():
+                    break
+                n += 1
+            c.execute(f'CREATE SCHEMA "{schema}"')
+            self._use(schema, creating=True)
+            c.execute(SCHEMA_SQL.read_text())
+        self._fixed()
+        return schema
+
+    def _activate(self, schema: str) -> None:
+        self.ledger.set_meta("projection_schema", schema)
+        self.ledger.set_meta("projection_profile", PROJECTION_PROFILE)
+
+    def _differences(self) -> list:
+        check = self.session.read("transition_check", {"frame": {"scope": ids.SCOPE}})
+        if check.get("unverified") != [] or not isinstance(check.get("differences"), list):
+            raise RebuildFailed("Attedra could not verify all projection transitions")
+        return check["differences"]
+
+    def _check_legacy_ids(self) -> None:
+        # Every triple coordinate and connection endpoint references items.id.
+        # Check before interpreting compact addresses or attempting a replay.
+        with self.conn.cursor(name="tend_upgrade_ids") as cursor:
+            cursor.execute("SELECT id FROM items")
+            for (identifier,) in cursor:
+                if not compact_id(identifier):
+                    raise RebuildFailed(
+                        f"Invalid legacy base ID {identifier!r}. Attedra reserves |, #, ^support: and ->. "
+                        "Keep the original projection and reconcile the ID with the previous reader."
+                    )
+
+    @_self
     def initialise(self) -> None:
-        """Create the first projection if none exists."""
-        if self.ledger.meta("projection_schema"):
+        """Create a projection or audit an older reader's store once under the ledger lock."""
+        old = self.ledger.meta("projection_schema")
+        if old is None:
+            with self.conn.transaction():
+                self._activate(self._create(None))
             return
-        self._create("proj_1")
-        self.ledger.set_meta("projection_schema", "proj_1")
+        profile = self.ledger.meta("projection_profile")
+        if profile == PROJECTION_PROFILE:
+            return
+        # Unstamped and 0.2.0 stores share the DDL but may have different transitions.
+        # Do not quarantine new failures or discard the pre-upgrade schema.
+        try:
+            with self.conn.transaction():
+                self._check_legacy_ids()
+                differences = self._differences()
+                self.ledger.set_meta("legacy_projection_schema", old)
+                if differences:
+                    self._rebuild_once("upgrade", "Attedra transition differences")
+                else:
+                    self._activate(old)
+                self.ledger.log("upgrade", "projection_upgrade", PROJECTION_PROFILE, previous=old,
+                                previous_profile=profile,
+                                schema=self.schema, differences=len(differences))
+        except BaseException:
+            self.schema = old  # PostgreSQL rolled back SET search_path with the DDL
+            raise
 
     # -- primitives ------------------------------------------------------------------------------
     def item(self, id: str, kind: str, label: str | None = None, definition: dict | None = None) -> None:
@@ -343,8 +415,8 @@ class Projector:
         for e in r.get("open", []) + r.get("upcoming", []):
             if e.get("kind") != "expectation":
                 continue
-            subject, ctx, _ = e["unit"].rpartition("#")[0].split("|")
-            out[ctx.removeprefix("expctx:")] = subject
+            unit = wire.base_ref(e["unit"])
+            out[unit["context"].removeprefix("expctx:")] = unit["item"]
         return out
 
     def _why(self, since: int) -> list[str]:
@@ -371,6 +443,8 @@ class Projector:
                 out.append(f"I dropped a reading ({r['reason']})")
             elif a == "quarantined":
                 out.append("a record could not be stored and was set aside")
+            elif a == "quarantine_released":
+                out.append("I retried the records set aside earlier")
             elif a == "rederived":
                 out.append("a GitHub event arrived out of order and I re-read its pull request or issue")
         return list(dict.fromkeys(out))
@@ -394,79 +468,75 @@ class Projector:
             now = self.ledger.successor(cid)
             if now not in after and (same_obligation(cid) in reopened or {cid, now} & withdrawn):
                 continue
-            if now in after:
-                if self.ledger.root(after[now]) != self.ledger.root(subject):
-                    self.ledger.log(agent, "obligation_changed", "; ".join(why), claim=cid, now_claim=now,
-                                    change="moved", was_subject=subject, now_subject=after[now])
-            else:
+            # A corrected request can move onto an Item whose evidence already fulfils it.
+            # The successor then exists in the ledger but not in the open list.
+            destination = after.get(now)
+            if destination is None and now and now != cid:
+                destination = self.ledger.root(self.ledger.claim(now).subject_id)
+            if destination and destination != self.ledger.root(subject):
+                self.ledger.log(agent, "obligation_changed", "; ".join(why), claim=cid, now_claim=now,
+                                change="moved", was_subject=subject, now_subject=destination, ended=now not in after)
+            elif now not in after:
                 self.ledger.log(agent, "obligation_changed", "; ".join(why), claim=cid, now_claim=now,
                                 change="closed", was_subject=subject)
 
     def _rebuild_once(self, agent: str, reason: str) -> str:
         old = self.ledger.meta("projection_schema")
-        try:
-            before = self.open_now() if old else {}
-        except Exception:
-            before = {}
-        since = max([r["id"] for r in self.ledger.revisions("rebuild")] or [0])
-        n = int(old.split("_")[1]) + 1 if old else 1
-        new = f"proj_{n}"
         self._current = None
         try:
-            self._create(new)
-            self._replay()
-            check = self.session.read("transition_check", {"frame": {"scope": ids.SCOPE}})
-            if check.get("differences"):
-                raise RebuildFailed(json.dumps(check["differences"])[:2000])
-        except Exception as e:          # any failure: the previous projection stays in use
-            culprit = self._current
-            with self.conn.cursor() as c:
-                c.execute(f'DROP SCHEMA IF EXISTS "{new}" CASCADE')
-            if old:
-                self._use(old)
-            self.ledger.log(agent, "rebuild_failed", f"{type(e).__name__}: {e}"[:2000], schema=new, record=culprit)
-            raise RebuildFailed(str(e), culprit) from e
-        # the swap, the markers, the change entries and the rebuild log commit together: a kill
-        # before the commit leaves the old projection in use and the ledger still stale, so the
-        # next rebuild redoes all of it; after the commit the entries exist (Z2, §8.2)
-        try:
-            after = self.open_now()
+            # Current Attedra reads use savepoints. Include the DDL and replay in the swap
+            # transaction so a failed or interrupted build cannot leave a partial schema.
             with self.conn.transaction():
-                self.ledger.set_meta("projection_schema", new)
+                before = self.open_now() if old else {}
+                since = max([r["id"] for r in self.ledger.revisions("rebuild")] or [0])
+                new = self._create(old)
+                self._replay()
+                differences = self._differences()
+                if differences:
+                    raise RebuildFailed(json.dumps(differences)[:2000])
+                after = self.open_now()
+                self._activate(new)
                 self.ledger.set_meta("stale", "0")
                 self.ledger.mark_projected()
                 self.ledger.set_meta("stale_reason", "")
                 self._record_changes(before, after, since, agent)
                 self.ledger.log(agent, "rebuild", reason or None, schema=new)
-        except BaseException as e:      # an interruption too: the old projection stays in use
-            with self.conn.cursor() as c:
-                c.execute(f'DROP SCHEMA IF EXISTS "{new}" CASCADE')
-            if old:
-                self._use(old)
+                if old and old != self.ledger.meta("legacy_projection_schema"):
+                    self._retire(old)
+        except BaseException as e:
+            self.schema = old  # the transaction also restored the previous search path
             if not isinstance(e, Exception):
                 raise
-            raise RebuildFailed(f"{type(e).__name__}: {e}") from e
-        self._drop_other_projections(new)
+            message = f"{type(e).__name__}: {e}"
+            self.ledger.log(agent, "rebuild_failed", message[:2000], record=self._current)
+            raise RebuildFailed(message, self._current) from e
         return new
 
-    def _drop_other_projections(self, keep: str) -> None:
-        """After a committed swap: the old projection, and any left by a rebuild killed before its
-        commit, are no longer referenced."""
-        with self.conn.cursor() as c:
-            for (name,) in c.execute("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'proj\\_%%' AND nspname <> %s",
-                                     (keep,)).fetchall():
-                c.execute(f'DROP SCHEMA IF EXISTS "{name}" CASCADE')
+    def _retire(self, old: str) -> None:
+        """Remove only the projection we just replaced. Preserve other objects and dependants."""
+        if not _SCHEMA.fullmatch(old):
+            raise RebuildFailed("Invalid previous projection schema")
+        try:
+            with self.conn.transaction(), self.conn.cursor() as c:
+                c.execute(f'DROP TABLE "{old}".assertions, "{old}".connections, "{old}".items RESTRICT')
+                c.execute(f'DROP FUNCTION "{old}".identifier_entries(jsonb), "{old}".discovery_entries(jsonb), '
+                          f'"{old}".target_entries(jsonb), "{old}".extension_content(jsonb) RESTRICT')
+                c.execute(f'DROP SCHEMA "{old}" RESTRICT')
+        except DependentObjectsStillExist:
+            # An external view or additional object would be lost by CASCADE.
+            self.ledger.log("tend", "projection_retained", "additional objects or dependencies", schema=old)
 
     def _replay(self) -> None:
         skip = self.quarantined()
         events: list[tuple] = []
-        for m in self.ledger.messages():
-            events.append((instants.sort_key(m["sent_at"]), 0, m["id"], m))
-        for a in self.ledger.owner_acts():
-            events.append((instants.sort_key(a["at"]), 1, a["id"], a))
+        for kind, records, key in ((0, self.ledger.messages(), "sent_at"), (1, self.ledger.owner_acts(), "at")):
+            for record in records:
+                if record["id"] in skip:
+                    continue
+                self._current = record["id"]  # even the timestamp may fail the current grammar
+                events.append((instants.sort_key(record[key]), kind, record["id"], record))
+        self._current = None
         for _, kind, rid, x in sorted(events, key=lambda e: e[:3]):
-            if rid in skip:
-                continue
             self._current = rid
             if kind == 0:
                 self.project_message(x["id"])

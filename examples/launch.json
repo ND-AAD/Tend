@@ -1,0 +1,144 @@
+{
+  "labels": {
+    "sync": "Sync files",
+    "art": "Artwork",
+    "deck": "Pitch deck"
+  },
+  "entries": [
+    {
+      "at": "2026-11-01T10:00:00Z",
+      "record": {
+        "item": "membership",
+        "context": "rev-1",
+        "source": "register",
+        "option": null,
+        "values": {
+          "@action": "connect",
+          "@connection": {
+            "@ref": "connection",
+            "from": "launch",
+            "to": "deck"
+          }
+        }
+      }
+    },
+    {
+      "at": "2026-11-01T10:00:00Z",
+      "record": {
+        "item": "rule",
+        "context": "rev-1",
+        "source": "register",
+        "option": null,
+        "values": {
+          "carry": {
+            "@carry": {
+              "scope": {
+                "@ref": "item",
+                "id": "launch"
+              },
+              "along": "attachment",
+              "toward": "referrer",
+              "pairs": [
+                [
+                  "version",
+                  "version",
+                  "equal"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "at": "2026-11-01T10:00:00Z",
+      "record": {
+        "item": "deck",
+        "context": "rev-1",
+        "source": "editor",
+        "option": null,
+        "values": {
+          "version": "v2",
+          "attachment": {
+            "@ref": "item",
+            "id": "art"
+          }
+        }
+      }
+    },
+    {
+      "at": "2026-11-02T10:00:00Z",
+      "record": {
+        "item": "artist",
+        "context": "rev-2",
+        "source": "artist",
+        "option": null,
+        "values": {
+          "@distribution": [
+            {
+              "@ref": "item",
+              "id": "person:alex"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "at": "2026-11-02T10:00:00Z",
+      "record": {
+        "item": "art",
+        "context": "rev-2",
+        "source": "artist",
+        "option": null,
+        "values": {
+          "version": "v1"
+        }
+      }
+    },
+    {
+      "at": "2026-11-03T10:00:00Z",
+      "record": {
+        "item": "choices",
+        "context": "rev-3",
+        "source": "minutes",
+        "option": null,
+        "values": {
+          "@action": "declare_set",
+          "@project": {
+            "@ref": "item",
+            "id": "launch"
+          }
+        }
+      }
+    },
+    {
+      "at": "2026-11-03T10:00:00Z",
+      "record": {
+        "item": "sync",
+        "context": "rev-3",
+        "source": "minutes",
+        "option": null,
+        "values": {
+          "@action": "declare_option",
+          "@set": {
+            "@ref": "item",
+            "id": "choices"
+          },
+          "@parents": []
+        }
+      }
+    },
+    {
+      "at": "2026-11-04T10:00:00Z",
+      "record": {
+        "item": "art",
+        "context": "rev-4",
+        "source": "artist",
+        "option": "sync",
+        "values": {
+          "version": "v2"
+        }
+      }
+    }
+  ]
+}

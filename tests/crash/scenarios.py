@@ -18,7 +18,7 @@ OWNER = "person:nick@example.com"
 ANN, BOB = "ann@acme.com", "bob@acme.com"
 REQUEST = "Nick, could you send me the deck by Friday?"
 OPEN_LINE = "Deliver: Acme deck v1, due 2026-11-13-08:00, asked by ann@acme.com"
-CHANGED_LINE = "Deliver: Acme deck v1, asked by ann@acme.com, no longer open"
+CHANGED_LINE = "Deliver: Acme deck v2 (was Acme deck v1), asked by ann@acme.com, no longer open"
 REVIEW = "Review: Add ledger (attedra#7), asked by gh:alice-dev"
 
 
